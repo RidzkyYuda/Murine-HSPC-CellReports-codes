@@ -1,9 +1,3 @@
-# Fig S6C - reconstruction (NOT the original script; original was never saved)
-# Reproduces results/dsRIP_DET_distribution.pdf: up/down TE subfamilies per TE class
-# Target bars (up/down): DNA 25/30, LINE 48/35, LTR 190/95, SINE 2/2
-# Thresholds that matched: padj <= 0.01 & |log2FC| > 0.02  (legend says 0.1 -> must be fixed)
-#
-# >>> EDIT the CONFIG block; verify the output against the target bars above. <<<
 
 suppressPackageStartupMessages({
   library(DESeq2); library(dplyr); library(tidyr); library(ggplot2)
