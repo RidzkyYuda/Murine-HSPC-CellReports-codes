@@ -1,0 +1,147 @@
+---
+title: "01 - QC metrics and cell filtering"
+author: "Ridzky Yuda, Ph.D."
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+source("../R/config.R"); source("../R/helpers.R")
+```
+
+# Purpose
+
+QC of the merged LSK scTE object and cell-level filtering.
+
+* Input: `obj_files$merged` (`LSK.merged.seurat.object.rds`, from `00_load_scTE_counts.Rmd`)
+* Adds metadata: `percent.mt`, `log10GenesPerUMI` (novelty score), `sample`, `group`; renames `orig.ident` -> `seq_folder`,
+  `nCount_RNA` -> `nUMI`, `nFeature_RNA` -> `nGene`.
+* Cell filter (as in the Methods): `nUMI >= 500`, `nGene >= 250`, `log10GenesPerUMI > 0.80`. No direct mitochondrial
+  filter (alcohol may affect mitochondrial transcripts; low-quality cells are removed indirectly by the cutoffs).
+* Output: `obj_files$filtered` (`HSPC_filtered_seurat_object.rds`).
+
+```{r libraries}
+# Required packages (install beforehand, not run here): Seurat, ggplot2, dplyr, stringr (tidyverse), Matrix
+library(Seurat)
+library(ggplot2)
+library(dplyr)
+library(stringr)
+```
+
+# Load the merged object
+
+```{r load}
+HSPC <- readRDS(obj_path("merged"))
+```
+
+# Pre-processing QC metrics
+
+```{r qc_metrics}
+# mitochondrial-derived reads
+HSPC[["percent.mt"]] <- PercentageFeatureSet(HSPC, pattern = "^mt-")
+head(HSPC@meta.data, 5)
+
+# Novelty score: log10(genes detected) / log10(UMIs) per cell
+HSPC$log10GenesPerUMI <- log10(HSPC$nFeature_RNA) / log10(HSPC$nCount_RNA)
+```
+
+# Sample metadata
+
+```{r metadata}
+metadata <- HSPC@meta.data
+metadata$cells <- rownames(metadata)       # cell IDs (prefixed with the library name by 00_load_scTE_counts.Rmd)
+
+metadata <- metadata %>%
+  dplyr::rename(seq_folder = orig.ident,
+                nUMI = nCount_RNA,
+                nGene = nFeature_RNA)
+
+# sample and group from the library prefix of the cell name (mapping defined in sample_table, R/config.R):
+#   RY22 -> Old alcohol1 / Old alcohol, RY23 -> Old alcohol2 / Old alcohol, RY26 -> Old control,
+#   RY33 -> Young alcohol, RY36 -> Young control
+metadata$sample <- NA
+metadata$group  <- NA
+for (i in seq_len(nrow(sample_table))) {
+  hit <- which(str_detect(metadata$cells, paste0("^", sample_table$library[i], "_")))
+  metadata$sample[hit] <- sample_table$sample[i]
+  metadata$group[hit]  <- sample_table$group[i]
+}
+
+# add metadata back to the Seurat object
+HSPC@meta.data <- metadata
+```
+
+# QC plots before filtering
+
+```{r qc_plots_before}
+# Library complexity: genes detected per UMI (novelty score)
+metadata %>%
+  ggplot(aes(x = log10GenesPerUMI, color = sample, fill = group)) +
+  geom_density(alpha = 0.2) +
+  theme_classic() +
+  geom_vline(xintercept = 0.8) +
+  ggtitle(" Library Complexity based on gene counts detected perUMI")
+
+# Genes detected vs UMIs, coloured by mitochondrial fraction
+metadata %>%
+  ggplot(aes(x = nUMI, y = nGene, color = percent.mt)) +
+  geom_point() + scale_colour_gradient(low = "gray90", high = "black") +
+  stat_smooth(method = lm) +
+  scale_x_log10() +
+  scale_y_log10() +
+  theme_classic() +
+  geom_vline(xintercept = 500) +
+  geom_hline(yintercept = 250) +
+  facet_wrap(~sample)
+
+# QC metrics as violin plots
+VlnPlot(HSPC, features = c("nUMI", "nGene", "percent.mt", "log10GenesPerUMI"), ncol = 4, pt.size = 0.0001)
+```
+
+# Cell-level filtering
+
+Mitochondrial reads can accumulate because of the treatment, so we did not filter on `percent.mt`
+(see Purpose). Cells with fewer than 500 UMIs, fewer than 250 genes or a library complexity <= 0.80 are removed.
+
+```{r filter_cells}
+HSPCfiltered <- subset(x = HSPC,
+                       subset = (nUMI >= 500) &
+                                (nGene >= 250) &
+                                (log10GenesPerUMI > 0.80))
+```
+
+# Gene-level filtering
+
+```{r filter_genes}
+# NOTE: the original code (and its comments) is inconsistent: the comment says "genes expressed in more than 10 cells"
+# but the threshold is >= 5 cells, and the resulting object (HSPCfiltered2) is NOT saved or used downstream - the
+# object saved below and used in 02 is HSPCfiltered (cell filter only, all genes). Kept unchanged.
+counts   <- LayerData(HSPCfiltered, assay = "RNA", layer = "counts")
+nonzero  <- counts > 0                                   # logical matrix: counts > 0 per gene and cell
+keep_genes      <- Matrix::rowSums(nonzero) >= 5         # TRUE if the gene is detected in >= 5 cells
+filtered_counts <- counts[keep_genes, ]
+HSPCfiltered2 <- CreateSeuratObject(filtered_counts, meta.data = HSPCfiltered@meta.data)   # not saved / not used
+```
+
+# QC after filtering
+
+```{r qc_plots_after}
+VlnPlot(HSPCfiltered, features = c("nUMI", "nGene", "percent.mt", "log10GenesPerUMI"), ncol = 4, pt.size = 0.0001)
+
+HSPCfiltered@meta.data %>%
+  ggplot(aes(x = log10GenesPerUMI, color = sample, fill = sample)) +
+  geom_density(alpha = 0.2) +
+  theme_classic() +
+  geom_vline(xintercept = 0.8) +
+  ggtitle(" Library Complexity based on gene counts detected perUMI")
+```
+
+# Save
+
+```{r save}
+saveRDS(HSPCfiltered, obj_path("filtered"))     # HSPC_filtered_seurat_object.rds
+```
+
+```{r session_info}
+sessionInfo()
+```

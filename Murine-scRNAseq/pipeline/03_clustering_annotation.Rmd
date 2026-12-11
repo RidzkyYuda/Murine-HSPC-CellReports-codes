@@ -1,0 +1,223 @@
+---
+title: "03 - Clustering, cluster markers and cell-type annotation"
+author: "Ridzky Yuda, Ph.D."
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+source("../R/config.R"); source("../R/helpers.R")
+out <- fig_dir("ClusterAnnotation")      # results/ClusterAnnotation/
+```
+
+# Purpose
+
+Final clustering of the integrated LSK object, cluster marker genes and cluster-to-cell-type renaming.
+
+* Input: `obj_files$integrated` (`IntegratedHSPCwithCC.Score.rds`, from `02_sctransform_cellcycle_integration.Rmd`).
+* Clustering (this is what produced the 32 clusters 0-31 mapped in `cluster_labels.csv`):
+  `RunPCA` -> `FindNeighbors(dims = 1:15, reduction = "integrated.dr")` -> `FindClusters(resolution = 1.2)` ->
+  `RunUMAP(dims = 1:15, reduction = "integrated.dr")`.
+* Cluster markers: `PrepSCTFindMarkers` + `FindAllMarkers(min.pct = 0.25, only.pos = TRUE, min.diff.pct = 0.25)`.
+* Naming: `combined2` (first annotation, intermediate) and `combined3` (final annotation after the discussion of
+  2024-10-24) are made from the **same clustered object** with `RenameIdents` (cluster number -> cell type);
+  `seurat_clusters` (0-31) is untouched, so `cluster_labels.csv` can be re-derived from the cluster numbers.
+* Output (in `data_dir` unless stated): `markersPreCompute.rds`, `ComputedAllMarkers.rds`, `combined2Cluster.Seurat.rds`,
+  `combined3Cluster.Seurat.rds` (= `obj_files$annotated`, input of all figures), and in `results/ClusterAnnotation/`:
+  `all_markers_additional_annotation.xlsx`, `all_markers.csv`, `UMAP3.pdf`, `OriginalUMAP.pdf`.
+
+Per-gene marker-validation plots (B cell, Ido-Amit HSC, MDP, CDP, MEP markers ...) are in the annotation-validation figure Rmd.
+
+```{r libraries}
+# Required packages (install beforehand, not run here):
+#   Seurat (v5), ggplot2, dplyr, AnnotationHub, ensembldb, writexl
+library(Seurat)
+library(ggplot2)
+library(dplyr)
+library(AnnotationHub)
+library(ensembldb)
+```
+
+# Clustering of the integrated object
+
+```{r clustering}
+IntegratedHSPCwithCC.Score <- readRDS(obj_path("integrated"))
+
+IntegratedHSPCwithCC.Score.PCA <- RunPCA(IntegratedHSPCwithCC.Score)
+IntegratedHSPCwithCC.Score.PCA <- FindNeighbors(IntegratedHSPCwithCC.Score.PCA, dims = 1:15, reduction = "integrated.dr")
+IntegratedHSPCwithCC.Score.PCA <- FindClusters(IntegratedHSPCwithCC.Score.PCA, resolution = 1.2)
+IntegratedHSPCwithCC.Score.PCA <- RunUMAP(IntegratedHSPCwithCC.Score.PCA, dims = 1:15, reduction = "integrated.dr")
+
+UMAP <- DimPlot(IntegratedHSPCwithCC.Score.PCA, reduction = "umap", group.by = "seurat_clusters",
+                label = T, shuffle = TRUE) +
+  theme(aspect.ratio = 1, legend.text = element_text(size = rel(0.8)))
+UMAP
+
+# should be the 32 clusters 0-31 that cluster_labels.csv maps
+stopifnot(identical(sort(as.integer(levels(IntegratedHSPCwithCC.Score.PCA$seurat_clusters))), 0:31))
+```
+
+# Cluster marker genes
+
+```{r markers}
+# prepare the SCT assay for marker detection (re-computes corrected counts to a common sequencing depth)
+markersPreCompute <- PrepSCTFindMarkers(IntegratedHSPCwithCC.Score.PCA)
+# positive markers of each cluster
+all_markers <- FindAllMarkers(markersPreCompute,
+                              min.pct = 0.25,
+                              only.pos = T,
+                              min.diff.pct = 0.25)
+
+saveRDS(markersPreCompute, file.path(data_dir, "markersPreCompute.rds"))
+saveRDS(all_markers,       file.path(data_dir, "ComputedAllMarkers.rds"))
+```
+
+```{r marker_annotation}
+# Ensembl annotation of the marker genes (latest Mus musculus EnsDb from AnnotationHub)
+ah <- AnnotationHub()
+ahDb <- query(ah, pattern = c("Mus musculus", "EnsDb"), ignore.case = TRUE)
+id <- ahDb %>% mcols() %>% rownames() %>% tail(n = 1)     # latest annotation
+edb <- ah[[id]]
+annotations <- genes(edb, return.type = "data.frame")
+annotations <- annotations %>%
+  dplyr::select(gene_id, gene_name, seq_name, gene_biotype, description)
+
+# merge gene annotation to the marker results
+all_markers_additional_annotation <- left_join(all_markers,
+                                               annotations[, c(1, 2, 4, 5)],
+                                               by = c("gene" = "gene_name"))
+all_markers_additional_annotation <- as.data.frame(all_markers_additional_annotation)
+save_xlsx(all_markers_additional_annotation, "all_markers_additional_annotation.xlsx", out)
+
+# rearrange marker columns (gene, gene_id first) and write csv
+all_markers_additional_annotation <- all_markers_additional_annotation[, c(7:8, 1:6, 9:10)]
+write.csv(all_markers_additional_annotation, file.path(out, "all_markers.csv"), quote = F)
+```
+
+# Marker overview used for annotation
+
+```{r marker_dotplot}
+print(DotPlot(IntegratedHSPCwithCC.Score.PCA, cols = "RdYlBu", assay = "RNA",
+              features = c("Slamf1", "Cd48", "Flt3", "Cd34", "Kit", "Ly6a", "Procr", "Mecom", "Trpc6", "Gata1",
+                           "Esam", "Tie1", "Mki67", "Top2a", "Eif2ak2", "Lgals1", "Cd19", "Ly6d", "Itgax", "Cebpb",
+                           "Cebpd", "Lmo4", "Spi1", "Irf8", "Klf1"),
+              group.by = "seurat_clusters")) +
+  theme(axis.text.x = element_text(size = rel(1), angle = 90)) +
+  ggtitle("Gene markers expression in each cluster") +
+  theme(plot.title = element_text(hjust = 0.5))
+```
+
+# Annotation round 1 (combined2; intermediate, superseded by combined3)
+
+```{r combined2}
+combined2 <- RenameIdents(object = IntegratedHSPCwithCC.Score.PCA,
+                          "0" = "LT-HSC",
+                          "1" = "MPP4",
+                          "2" = "ST-HSC",
+                          "3" = "CLP",
+                          "4" = "MPP4",
+                          "5" = "ST-HSC",
+                          "6" = "CLP",
+                          "7" = "Mito high prog",
+                          "8" = "ST-HSC",
+                          "9" = "CLP",
+                          "10" = "Mito high prog",
+                          "11" = "MPP3",
+                          "12" = "CyclingProg",
+                          "13" = "MPP3",
+                          "14" = "Baso/Mast progenitor",
+                          "15" = "Baso/Mast progenitor",
+                          "16" = "ST-HSC",
+                          "17" = "Mito high prog",
+                          "18" = "Mito high prog",
+                          "19" = "pDC/DC progenitor",
+                          "20" = "T cell progenitor",
+                          "21" = "PKR+ progenitor",
+                          "22" = "MPP3",
+                          "23" = "Baso/Mast progenitor",
+                          "24" = "T cell progenitor",
+                          "25" = "Ery progenitor",
+                          "26" = "Mito high prog",
+                          "27" = "B cell prog",
+                          "28" = "B cell prog",
+                          "29" = "Myeloid",
+                          "30" = "Mito high prog",
+                          "31" = "Mito high prog")
+
+UMAP2 <- DimPlot(object = combined2, reduction = "umap", label = T, pt.size = 0.5, repel = T, label.size = 3)
+UMAP2
+saveRDS(combined2, file.path(data_dir, "combined2Cluster.Seurat.rds"))
+```
+
+# Annotation round 2 (combined3; final, = obj_files$annotated)
+
+Renaming after the discussion on October 24th 2024 (changes relative to combined2):
+
+* Cycling progenitor cluster 12 -> MPP2
+* "Myeloid" cluster 29 -> GMP (neutrophil progenitor)
+* Erythroid progenitor cluster 25 -> MEP
+* PKR+ progenitor cluster 21 -> ST-HSC
+* clusters 7 -> "Unknown"; 10 and 17 -> MDP; 14, 18, 26 -> B cell prog; 30 -> pDC/DC progenitor; 31 -> CDP
+  (the former "Mito high prog" group is dissolved)
+* 14 and 15, previously "Baso/Mast progenitor": 14 now "B cell prog", 15 stays "Baso/Mast progenitor"
+
+References used for the annotation:
+https://www.cell.com/cell/fulltext/S0092-8674(15)01493-2,
+https://www.nature.com/articles/s41556-018-0121-4,
+https://www.sciencedirect.com/science/article/pii/S0092867419308979
+
+```{r combined3}
+combined3 <- RenameIdents(object = IntegratedHSPCwithCC.Score.PCA,
+                          "0" = "LT-HSC",
+                          "1" = "MPP4",
+                          "2" = "ST-HSC",
+                          "3" = "CLP",
+                          "4" = "MPP4",
+                          "5" = "ST-HSC",
+                          "6" = "CLP",
+                          "7" = "Unknown",
+                          "8" = "ST-HSC",
+                          "9" = "CLP",
+                          "10" = "MDP",
+                          "11" = "MPP3",
+                          "12" = "MPP2",
+                          "13" = "MPP3",
+                          "14" = "B cell prog",
+                          "15" = "Baso/Mast progenitor",
+                          "16" = "ST-HSC",
+                          "17" = "MDP",
+                          "18" = "B cell prog",
+                          "19" = "pDC/DC progenitor",
+                          "20" = "T cell progenitor",
+                          "21" = "ST-HSC",
+                          "22" = "MPP3",
+                          "23" = "Baso/Mast progenitor",
+                          "24" = "T cell progenitor",
+                          "25" = "MEP",
+                          "26" = "B cell prog",
+                          "27" = "B cell prog",
+                          "28" = "B cell prog",
+                          "29" = "GMP",
+                          "30" = "pDC/DC progenitor",
+                          "31" = "CDP")
+
+UMAP3 <- DimPlot(object = combined3, reduction = "umap", label = TRUE, pt.size = 0.5, repel = T, label.size = 3)
+UMAP3
+ggsave(file.path(out, "UMAP3.pdf"), UMAP3, device = cairo_pdf, width = 13, height = 8, units = c("in"))
+
+OriginalUMAP <- DimPlot(object = IntegratedHSPCwithCC.Score.PCA, reduction = "umap", label = TRUE,
+                        pt.size = 0.5, repel = T, label.size = 3)
+OriginalUMAP
+ggsave(file.path(out, "OriginalUMAP.pdf"), OriginalUMAP, device = cairo_pdf, width = 13, height = 8, units = c("in"))
+```
+
+```{r save_annotated}
+# seurat_clusters (0-31) is preserved; Idents hold the (old-style) cell-type names.
+# NOTE: the figure Rmds recompute CellType from seurat_clusters via cluster_labels.csv (annotate_celltypes()).
+saveRDS(combined3, obj_path("annotated"))      # combined3Cluster.Seurat.rds
+table(combined3$seurat_clusters, Idents(combined3))
+```
+
+```{r session_info}
+sessionInfo()
+```

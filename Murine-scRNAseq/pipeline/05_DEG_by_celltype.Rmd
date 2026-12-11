@@ -1,0 +1,154 @@
+---
+title: "05 - Differential expression (Wilcoxon) per cell type and comparison"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+source("../R/config.R"); source("../R/helpers.R")
+out <- fig_dir("05_DEG_by_celltype")      # results/05_DEG_by_celltype/
+```
+
+# Purpose
+
+Wilcoxon rank-sum DEGs (Seurat `FindMarkers(test.use = "wilcox")` on the SCT assay after `PrepSCTFindMarkers`) for
+every HSPC cluster and five comparisons: OA vs OC, YA vs YC, OC vs YC, OA vs YC, YA vs OC
+(group labels: Old alcohol = RY22 + RY23, see `config.R`).
+
+* Input : annotated Seurat object (`obj_files$annotated`, output of pipeline/03), loaded with `load_annotated()`.
+* Output: `results/05_DEG_by_celltype/<comparison>_<population>_DEG-Wilcox.xlsx` (one file per population x comparison, original
+  file-name pattern without the date; column `genes` holds the feature name), `DEG_results_all.rds` (nested list
+  `[[population]][[comparison]]`), `Upregulated_genes_OAvsOCwilcox.rds`, `Downregulated_genes_OAvsOCwilcox.rds`,
+  Venn diagrams of LT-HSC up/down genes (YA vs YC against OA vs OC).
+* LT-HSC tables OA vs OC / YA vs YC / OC vs YC are the source of Table S2 (padj <= 0.05, avg_log2FC >= 0.58 in absolute value)
+  and are read by the figure scripts (to be released after validation).
+
+```{r libraries}
+# Required packages: Seurat (v4.1.1-style SCT workflow), dplyr, ggplot2, ggVennDiagram, writexl
+library(ggVennDiagram)
+library(writexl)
+```
+
+# Load object and build the "celltype_group" identities
+
+```{r load_object}
+options(future.globals.maxSize = 26000 * 1024^2)   # raise the RAM limit for future (otherwise FindMarkers fails)
+
+# NOTE: the ORIGINAL (2025-01-12_Reanalysis_DEG.Rmd, lines 262-278) did not use the CellType column. It took
+#   Idents(CombinedCluster) as stored in combined3Cluster.Seurat.rds, i.e. the OLD cluster names of
+#   2024-10-02_cluster_annotation.Rmd (e.g. "MPP4", "Baso/Mast progenitor", "T cell progenitor", "pDC/DC progenitor"),
+#   pasted them with `group` ("celltype.stim") and ran PrepSCTFindMarkers().
+#   Here the identities are built from CellType (submitted labels). Cluster membership is identical, only the names of
+#   4 populations differ: MPP4 -> "MPP4/LMPP", Baso/Mast progenitor -> "Baso-Mast-Prog", T cell progenitor -> "T cell prog",
+#   pDC/DC progenitor -> "pDC/DC-prog" (never tested in the original).
+#   The manuscript labels are used so that the results equal Table S2; see cluster_labels.csv.
+obj <- load_annotated()
+obj <- make_celltype_stim_idents(obj, celltype_col = "CellType")   # celltype.stim = "<CellType>_<group>", + PrepSCTFindMarkers
+table(obj$celltype.stim)
+```
+
+# Wilcoxon DEGs for all populations x 5 comparisons
+
+```{r deg_all}
+# population label (CellType, submitted labels) -> tag used in the original file names
+populations <- c("LT-HSC" = "LT-HSC", "MPP3" = "MPP3", "GMP" = "GMP", "MEP" = "MEP", "MPP2" = "MPP2",
+                 "MPP4/LMPP" = "MPP4", "ST-HSC" = "ST-HSC", "MDP" = "MDP", "CLP" = "CLP", "CDP" = "CDP",
+                 "B cell prog" = "Bcellpro", "T cell prog" = "Tcellpro", "Baso-Mast-Prog" = "BasoMastProg",
+                 "Unknown" = "Unknown")
+# original blocks: a. LT-HSC, b. MPP3, c. GMP, d. MEP, e. MPP2, f. MPP4, g. ST-HSC, h. MDP, i. CLP, j. CDP,
+#                  k. B cell prog, l. T cell prog, m. Baso/Mast progenitor, n. Unknown
+
+deg_results <- list()
+for (ct in names(populations)) {
+  tag <- populations[[ct]]
+  res <- run_deg_all(obj, ct)                    # list(OAvsOC, YAvsYC, OCvsYC, OAvsYC, YAvsOC); adds column `genes`
+  deg_results[[tag]] <- res
+  for (cmp in names(res))                        # original: xlsx::write.xlsx(..., "<date>_<cmp>_<tag>_DEG-Wilcox.xlsx")
+    save_xlsx(res[[cmp]], paste0(cmp, "_", tag, "_DEG-Wilcox.xlsx"), out)
+}
+saveRDS(deg_results, file.path(out, "DEG_results_all.rds"))
+
+# shortcuts used below (names as in the original code)
+OAvsOCWilcox <- deg_results[["LT-HSC"]]$OAvsOC
+YAvsYCWilcox <- deg_results[["LT-HSC"]]$YAvsYC
+OCvsYCWilcox <- deg_results[["LT-HSC"]]$OCvsYC
+```
+
+# LT-HSC: up- / downregulated genes OA vs OC (.rds)
+
+```{r lthsc_gene_lists}
+OAvsOCWilcox_upregulated <- OAvsOCWilcox[
+  OAvsOCWilcox$p_val_adj < 0.05 &
+    OAvsOCWilcox$avg_log2FC > 0.58 &
+    !grepl("gene-id|transcript-id", rownames(OAvsOCWilcox)),     # excludes scTE features (TEs)
+]
+saveRDS(rownames(OAvsOCWilcox_upregulated), file = file.path(out, "Upregulated_genes_OAvsOCwilcox.rds"))
+
+OAvsOCWilcox_downregulated <- OAvsOCWilcox[
+  OAvsOCWilcox$p_val_adj < 0.05 &
+    OAvsOCWilcox$avg_log2FC < -0.58 &
+    !grepl("gene-id|transcript-id", rownames(OAvsOCWilcox)),
+]
+saveRDS(rownames(OAvsOCWilcox_downregulated), file = file.path(out, "Downregulated_genes_OAvsOCwilcox.rds"))
+```
+
+# LT-HSC Venn diagrams (up / down in YA vs YC against OA vs OC)
+
+```{r lthsc_venn}
+# Significant genes (padj <= 0.05, |avg_log2FC| >= 0.58), ordered by fold change
+Up.OAvsOCWilcox <- OAvsOCWilcox %>%
+  dplyr::filter(p_val_adj <= 0.05) %>% dplyr::filter(avg_log2FC >= 0.58) %>% dplyr::arrange(desc(avg_log2FC))
+GenesUpOAvsOC <- Up.OAvsOCWilcox$genes
+Dn.OAvsOCWilcox <- OAvsOCWilcox %>%
+  dplyr::filter(p_val_adj <= 0.05) %>% dplyr::filter(avg_log2FC <= -0.58) %>% dplyr::arrange(desc(avg_log2FC))
+GenesDnOAvsOC <- Dn.OAvsOCWilcox$genes
+Sig.OAvsOCWilcox <- rbind(Up.OAvsOCWilcox, Dn.OAvsOCWilcox)
+SigGenesOAvsOC <- Sig.OAvsOCWilcox$genes
+
+Up.YAvsYCWilcox <- YAvsYCWilcox %>%
+  dplyr::filter(p_val_adj <= 0.05) %>% dplyr::filter(avg_log2FC >= 0.58) %>% dplyr::arrange(desc(avg_log2FC))
+GenesUpYAvsYC <- Up.YAvsYCWilcox$genes
+# NOTE: BUG IN THE ORIGINAL, KEPT AS IS - the "downregulated" table of YA vs YC filters avg_log2FC >= 0.58 (not <= -0.58),
+#   so Dn.YAvsYCWilcox is identical to Up.YAvsYCWilcox and the "Down in YA vs YC" Venn is wrong.
+Dn.YAvsYCWilcox <- YAvsYCWilcox %>%
+  dplyr::filter(p_val_adj <= 0.05) %>% dplyr::filter(avg_log2FC >= 0.58) %>% dplyr::arrange(desc(avg_log2FC))
+GenesDnYAvsYC <- Dn.YAvsYCWilcox$genes
+Sig.YAvsYCWilcox <- rbind(Up.YAvsYCWilcox, Dn.YAvsYCWilcox)
+SigGenesYAvsYC <- Sig.YAvsYCWilcox$genes
+
+Up.OCvsYCWilcox <- OCvsYCWilcox %>%
+  dplyr::filter(p_val_adj <= 0.05) %>% dplyr::filter(avg_log2FC >= 0.58) %>% dplyr::arrange(desc(avg_log2FC))
+GenesUpOCvsYC <- Up.OCvsYCWilcox$genes
+# NOTE: same bug as above (>= 0.58 instead of <= -0.58); kept. The OC vs YC lists are not used in any Venn diagram.
+Dn.OCvsYCWilcox <- OCvsYCWilcox %>%
+  dplyr::filter(p_val_adj <= 0.05) %>% dplyr::filter(avg_log2FC >= 0.58) %>% dplyr::arrange(desc(avg_log2FC))
+GenesDnOCvsYC <- Dn.OCvsYCWilcox$genes
+Sig.OCvsYCWilcox <- rbind(Up.OCvsYCWilcox, Dn.OCvsYCWilcox)
+SigGenesOCvsYC <- Sig.OCvsYCWilcox$genes
+
+# Upregulated genes
+gene_list_up <- list(A = sample(GenesUpYAvsYC), B = sample(GenesUpOAvsOC))
+up <- ggVennDiagram(gene_list_up, category.names = c("Up in YA vs YC", "Up in OA vs OC"), label = "count") +
+  scale_x_continuous(expand = expansion(mult = .2)) +
+  scale_fill_distiller(palette = "Reds", direction = 1) + coord_flip()
+save_pdf(up, "VennDiagram_LT-HSC_Upregulated_genes.pdf", out, width = 5, height = 4)
+
+intersect(GenesUpYAvsYC, GenesUpOAvsOC)   # up with EtOH in both young and old
+setdiff(GenesUpYAvsYC, GenesUpOAvsOC)     # up with EtOH only in young
+setdiff(GenesUpOAvsOC, GenesUpYAvsYC)     # up with EtOH only in old
+
+# Downregulated genes
+gene_list_dn <- list(D = sample(GenesDnYAvsYC), E = sample(GenesDnOAvsOC))
+dn <- ggVennDiagram(gene_list_dn, category.names = c("Down in YA vs YC", "Down in OA vs OC"), label = "count") +
+  scale_x_continuous(expand = expansion(mult = .2)) +
+  scale_fill_distiller(palette = "Reds", direction = 1) + coord_flip()
+save_pdf(dn, "VennDiagram_LT-HSC_Downregulated_genes.pdf", out, width = 5, height = 4)
+
+intersect(GenesDnYAvsYC, GenesDnOAvsOC)
+setdiff(GenesDnYAvsYC, GenesDnOAvsOC)
+setdiff(GenesDnOAvsOC, GenesDnYAvsYC)
+```
+
+```{r session}
+sessionInfo()
+```
