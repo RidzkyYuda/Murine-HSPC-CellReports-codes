@@ -1,0 +1,276 @@
+---
+title: "Figure S6D-E and Table S5: reproducible edgeR (Tebaldi protocol) analysis, mouse BM dsRIP-seq"
+output: html_notebook
+editor_options:
+  chunk_output_type: inline
+---
+
+Purpose: regenerate Figure S6D (Venn of Selection 1 / Selection 2), Table S5, and Figure S6E
+from the raw featureCounts matrices, in ONE script. The statistics (filterByExpr, TMM,
+glmQLFit/glmQLFTest, contrasts, class rules) are copied unchanged from
+`2025-09-12_Mouse_BM_dsRIP_Analysis_Tebaldi_Protocol.rmd`, so results should equal the saved
+selection1/selection2 tables. Check chunk "validation" before using any numbers.
+
+Run with the working directory = this project folder (contains `countmatrix/`).
+Written 2026-12-10; NOT yet executed (no R in the authoring environment): run it and read the validation output.
+
+```{r setup}
+suppressPackageStartupMessages({
+  library(tidyverse)
+  library(edgeR)
+})
+out_dir <- "S6DE_output"
+dir.create(out_dir, showWarnings = FALSE)
+
+# Palette: INPUT = greys, J2-RIP (dsRIP) = oranges. Edit to match the manuscript figure.
+cond_levels <- c("INPUT_Control", "INPUT_Alcohol", "dsRIP_Control", "dsRIP_Alcohol")
+cond_labels <- c("INPUT_OC", "INPUT_OA", "J2-RIP_OC", "J2-RIP_OA")
+cond_cols   <- c("#BDBDBD", "#FD9A3B", "#7A7A7A", "#C85200")
+names(cond_cols) <- cond_levels
+```
+
+# 1. Load the featureCounts output (counting.sh: -p -s 2 -M -O, v2.0.1)
+
+```{r load}
+rd <- function(f) {
+  d <- read.table(f, header = TRUE, sep = "\t", comment.char = "#", check.names = FALSE,
+                  stringsAsFactors = FALSE)   # first line "# Program:featureCounts ..." is skipped
+  rownames(d) <- d$Geneid
+  d[, -1]
+}
+gene_df <- rd("countmatrix/2025-09-11_raw_counts_genes_mouseBM.txt")
+te_df   <- rd("countmatrix/2025-09-11_raw_counts_te_mouseBM.txt")
+
+# after dropping Geneid: Chr Start End Strand Length <attr1> <attr2> <20 samples>
+stopifnot(identical(colnames(gene_df)[8:ncol(gene_df)], colnames(te_df)[8:ncol(te_df)]))
+samples_raw <- colnames(gene_df)[8:ncol(gene_df)]
+samples <- sub(".*(RY[0-9]+_(dsRNA|Input)).*", "\\1", samples_raw)
+stopifnot(length(samples) == 20, !any(duplicated(samples)))
+
+colnames(gene_df)[6:7] <- c("gene_id", "gene_type")
+colnames(te_df)[6:7]   <- c("family_id", "class_id")
+te_df$Chr <- "multiChr"; te_df$Strand <- "+/-"; te_df$Start <- "multiregions"; te_df$End <- "multiregions"
+
+gene_df$TE_class <- "nonTE"; gene_df$TE_family <- "nonTE"; gene_df$biotype <- gene_df$gene_type
+te_df$gene_id <- NA;         te_df$biotype <- NA
+te_df$TE_class <- te_df$class_id; te_df$TE_family <- te_df$family_id
+
+common_cols <- c("Chr","Start","End","Strand","Length","gene_id","TE_class","TE_family","biotype")
+gene_df <- gene_df[, c(common_cols, samples_raw)]
+te_df   <- te_df[,   c(common_cols, samples_raw)]
+all_df  <- rbind(gene_df, te_df)
+stopifnot(!any(duplicated(rownames(all_df))))
+
+r_anno <- all_df[, common_cols]; r_anno$Geneid <- rownames(r_anno)
+counts_df <- all_df[, samples_raw]; colnames(counts_df) <- samples
+```
+
+# 2. Sample metadata (RY71-75 = Control, RY76-80 = Alcohol)
+
+```{r meta}
+rynum <- as.integer(sub("RY([0-9]+)_.*", "\\1", samples))
+type      <- ifelse(grepl("dsRNA", samples), "dsRIP", "INPUT")
+treatment <- ifelse(rynum <= 75, "Control", "Alcohol")
+c_anno <- data.frame(sample = samples, type = type, treatment = treatment,
+                     replicate = ((rynum - 71) %% 5) + 1,
+                     condition = paste(type, treatment, sep = "_"),
+                     stringsAsFactors = FALSE)
+rownames(c_anno) <- c_anno$sample
+print(table(c_anno$condition))
+stopifnot(all(table(c_anno$condition) == 5))
+```
+
+# 3. edgeR analysis (UNCHANGED from the original Rmd)
+
+```{r edgeR}
+edgeRglmQLF <- function(mat = edge_f, contro, cpm_mat = edge_n, label = "",
+                        sig_thr = 0.5, sig_col = "CPM", fc_thr = 0.5,
+                        pval_thr = 0.05, pval_col = "p_val", names = FALSE) {
+  degs <- glmQLFTest(edge_f, contrast = contro)$table[, -3]
+  colnames(degs) <- c("log2_FC", "log2_CPM", "p_val")
+  a_levels  <- rownames(contro)[which(contro != 0)]
+  a_samples <- which(cpm_mat$samples$group %in% a_levels)
+  cpm_sele  <- cpm(cpm_mat, log = TRUE)[, a_samples]
+  degs$log2_CPM <- apply(cpm_sele, 1, function(x) mean(x))
+  degs$p_adj <- p.adjust(degs$p_val, method = "BH")
+  degs$CPM   <- round(2^degs$log2_CPM, 2)
+  degs$class <- "="
+  degs[which(degs[, sig_col] >= sig_thr & degs$log2_FC >= fc_thr    & degs[, pval_col] <= pval_thr), "class"] <- "+"
+  degs[which(degs[, sig_col] >= sig_thr & degs$log2_FC <= (-fc_thr) & degs[, pval_col] <= pval_thr), "class"] <- "-"
+  degs$class <- as.factor(degs$class)
+  degs$comp <- label
+  degs$id   <- rownames(degs)
+  degs <- degs[, c("id", "comp", "log2_FC", "CPM", "p_val", "p_adj", "class")]
+  if (names == "TRUE") colnames(degs) <- paste(label, colnames(degs), sep = "_")
+  degs
+}
+
+edge_c <- DGEList(counts = counts_df, group = c_anno$condition, samples = c_anno, genes = r_anno)
+keep   <- filterByExpr(edge_c)
+edge_c <- edge_c[keep, , keep.lib.sizes = FALSE]
+edge_n <- calcNormFactors(edge_c, method = "TMM")
+
+design <- model.matrix(~0 + group, data = edge_c$samples)
+colnames(design) <- levels(edge_c$samples$group)
+rownames(design) <- edge_c$samples$sample
+edge_d <- estimateDisp(edge_n, design, robust = TRUE)
+
+# The 2025 analysis ran on edgeR 3.40.2 (R 4.2.1). edgeR >= 4.0 changed the quasi-likelihood defaults
+# (adjusted deviances for low counts). legacy_ql = TRUE asks edgeR 4 to reproduce the old behaviour;
+# on edgeR 3.x the argument does not exist and is skipped automatically.
+legacy_ql <- TRUE
+cat("edgeR version:", as.character(packageVersion("edgeR")), "\n")
+ql_args <- list(edge_d, design, robust = TRUE)
+if ("legacy" %in% names(formals(getS3method("glmQLFit", "DGEList")))) ql_args$legacy <- legacy_ql
+edge_f <- do.call(glmQLFit, ql_args)
+
+mk <- function(lbl, label) {
+  # do.call passes the contrast string itself (makeContrasts would otherwise look for a variable called 'lbl')
+  contro <- do.call(makeContrasts, list(lbl, levels = design))
+  edgeRglmQLF(mat = edge_f, cpm_mat = edge_n, contro = contro, label = label,
+              sig_thr = 0.5, sig_col = "CPM", fc_thr = 0, pval_thr = 0.05,
+              pval_col = "p_val", names = TRUE)
+}
+dsRIP_DEGs  <- mk("(dsRIP_Alcohol-dsRIP_Control)", "dsRIP")
+INPUT_DEGs  <- mk("(INPUT_Alcohol-INPUT_Control)", "INPUT")
+sele1_DEGs  <- mk("(dsRIP_Alcohol + dsRIP_Control) - (INPUT_Alcohol + INPUT_Control)", "sele_1")
+sele2_DEGs  <- mk("(dsRIP_Alcohol - dsRIP_Control) - (INPUT_Alcohol - INPUT_Control)", "sele_2")
+
+dsRIP_1f_df <- bind_cols(sele1_DEGs[, c(1, 3, 4, 5, 7)], sele2_DEGs[, c(3, 5, 6, 7)],
+                         dsRIP_DEGs[, c(3, 5, 7)], INPUT_DEGs[, c(3, 5, 7)])
+fuse_df <- full_join(r_anno, dsRIP_1f_df, by = c("Geneid" = "sele_1_id"))
+fuse_df$sele_3_class <- ifelse(abs(fuse_df$dsRIP_log2_FC) > abs(fuse_df$INPUT_log2_FC), "+", "=")
+```
+
+# 4. Selections, Table S5, Venn numbers
+
+Selection 1: dsRIP over INPUT (p < 0.05, avg CPM >= 0.5, log2FC >= 0).
+Selection 2: interaction (RIP - INPUT) in Alcohol vs Control (p < 0.05, same CPM rule, log2FC >= 0). All p-values are unadjusted (BH values are exported alongside).
+Selection 3 (dsRIP change > INPUT change) was defined in the original Rmd but is NOT part of Table S5.
+
+```{r selections}
+S1 <- fuse_df %>% filter(sele_1_class == "+")
+S2 <- fuse_df %>% filter(sele_2_class == "+")
+S12 <- S1 %>% filter(Geneid %in% S2$Geneid)
+S123 <- S12 %>% filter(sele_3_class == "+")
+
+venn_n <- c(S1_only = nrow(S1) - nrow(S12), both = nrow(S12), S2_only = nrow(S2) - nrow(S12),
+            S1_total = nrow(S1), S2_total = nrow(S2), S1S2S3 = nrow(S123),
+            S12_TE = sum(S12$TE_class != "nonTE"), S12_genes = sum(S12$TE_class == "nonTE"))
+print(venn_n)
+
+# Table S5 = Selection 1 AND Selection 2 (same columns as the submitted table)
+s5_cols <- c("Chr","Start","End","Strand","Length","gene_id","TE_class","TE_family","biotype","Geneid",
+             "sele_1_log2_FC","sele_1_CPM","sele_1_p_val","sele_1_class",
+             "sele_2_log2_FC","sele_2_p_val","sele_2_p_adj","sele_2_class",
+             "dsRIP_log2_FC","dsRIP_p_val","dsRIP_class","INPUT_log2_FC","INPUT_p_val","INPUT_class")
+tableS5 <- S12[, s5_cols]
+if (requireNamespace("writexl", quietly = TRUE)) {
+  writexl::write_xlsx(tableS5, file.path(out_dir, "Table_S5_regenerated.xlsx"))
+  writexl::write_xlsx(S123[, s5_cols], file.path(out_dir, "Selection1_2_3_final_list.xlsx"))
+} else {
+  write.csv(tableS5, file.path(out_dir, "Table_S5_regenerated.csv"), row.names = FALSE)
+  write.csv(S123[, s5_cols], file.path(out_dir, "Selection1_2_3_final_list.csv"), row.names = FALSE)
+}
+```
+
+```{r validation}
+# Expected from the saved analysis: S1 7088, S2 716, overlap 660 (586 genes + 74 TEs), S1-only 6428, S2-only 56, S1&S2&S3 = 27
+exp <- c(S1_total = 7088, S2_total = 716, both = 660, S1_only = 6428, S2_only = 56, S12_TE = 74, S12_genes = 586, S1S2S3 = 27)
+cmp <- data.frame(expected = exp, observed = venn_n[names(exp)])
+print(cmp)
+if (!all(cmp$expected == cmp$observed)) warning("Counts differ from the saved results (edgeR version?). Inspect before using.")
+
+s5_file <- "Table_S5_dsRNA_gene_lists_murine_BM.xlsx"   # copy the submitted table next to this Rmd to compare
+if (file.exists(s5_file) && requireNamespace("readxl", quietly = TRUE)) {
+  s5 <- readxl::read_excel(s5_file)
+  cat("Table S5 identical gene set to regenerated list:", setequal(s5$Geneid, tableS5$Geneid), "\n")
+}
+```
+
+# 5. Figure S6D: Venn (area-proportional circles, numbers computed above)
+
+```{r venn, fig.width=6, fig.height=5}
+lens <- function(d, r1, r2) {
+  if (d >= r1 + r2) return(0)
+  if (d <= abs(r1 - r2)) return(pi * min(r1, r2)^2)
+  a1 <- acos((d^2 + r1^2 - r2^2) / (2 * d * r1)); a2 <- acos((d^2 + r2^2 - r1^2) / (2 * d * r2))
+  r1^2 * a1 + r2^2 * a2 - 0.5 * sqrt((-d + r1 + r2) * (d + r1 - r2) * (d - r1 + r2) * (d + r1 + r2))
+}
+nA <- venn_n[["S1_total"]]; nB <- venn_n[["S2_total"]]; nAB <- venn_n[["both"]]
+rA <- sqrt(nA / pi); rB <- sqrt(nB / pi)
+d  <- uniroot(function(d) lens(d, rA, rB) - nAB, c(abs(rA - rB) + 1e-6, rA + rB - 1e-6))$root
+circle <- function(cx, r, n = 400) { t <- seq(0, 2 * pi, length.out = n); data.frame(x = cx + r * cos(t), y = r * sin(t)) }
+cA <- circle(0, rA)   # Selection 1, centred at x = 0
+cB <- circle(d, rB)   # Selection 2, centred at x = d so the overlap area equals the intersection count
+vennp <- ggplot() +
+  geom_polygon(data = cA, aes(x, y), fill = "#A8DDCB", colour = NA, alpha = 0.9) +
+  geom_polygon(data = cB, aes(x, y), fill = "#F4A582", colour = NA, alpha = 0.85) +
+  annotate("text", x = -rA / 2, y = 0, label = format(venn_n[["S1_only"]], big.mark = ","), size = 5) +
+  annotate("text", x = d - rB * 0.1, y = 0, label = format(nAB, big.mark = ","), size = 5, fontface = "bold") +
+  annotate("text", x = d + rB * 1.35, y = rB * 0.9, label = format(venn_n[["S2_only"]], big.mark = ","), size = 4) +
+  annotate("text", x = -rA, y = rA * 1.12, hjust = 0, size = 3.5, colour = "#2E8B6E",
+           label = "Selection 1: J2-RIP > INPUT (p < 0.05)") +
+  annotate("text", x = rA * 0.2, y = -rA * 1.12, hjust = 0, size = 3.5, colour = "#C85200",
+           label = "Selection 2: RIP enrichment OA > OC, normalised to INPUT (p < 0.05)") +
+  coord_equal() + theme_void()
+vennp
+ggsave(file.path(out_dir, "S6D_venn_regenerated.pdf"), vennp, width = 6, height = 5)
+```
+
+# 6. Figure S6E: CPM of representative TEs and Gapdh
+
+Stars are the Selection-2 interaction p-value (RIP - INPUT, OA vs OC; edgeR QL F-test; unadjusted). The bracket spans all four groups
+because that is what the test compares. The within-J2-RIP OA vs OC p-value is exported separately and is NOT the one shown.
+
+```{r s6e, fig.width=7, fig.height=3.2}
+genes <- c("MER34A1", "L1M3de", "RMER19B2", "Gapdh")
+cpm_mat <- cpm(edge_n, log = FALSE)
+stopifnot(all(genes %in% rownames(cpm_mat)))
+
+long <- as.data.frame(cpm_mat[genes, ]) %>% rownames_to_column("id") %>%
+  pivot_longer(-id, names_to = "sample", values_to = "cpm") %>%
+  left_join(c_anno, by = "sample") %>%
+  mutate(condition = factor(condition, levels = cond_levels, labels = cond_labels),
+         id = factor(id, levels = genes))
+summ <- long %>% group_by(id, condition) %>%
+  summarise(avg = mean(cpm), se = sd(cpm) / sqrt(n()), .groups = "drop")
+
+stat <- data.frame(id = genes,
+  p_interaction     = sele2_DEGs[genes, "sele_2_p_val"],
+  padj_interaction  = sele2_DEGs[genes, "sele_2_p_adj"],
+  p_dsRIP_OA_vs_OC  = dsRIP_DEGs[genes, "dsRIP_p_val"],
+  p_INPUT_OA_vs_OC  = INPUT_DEGs[genes, "INPUT_p_val"])
+stat$label <- ifelse(is.na(stat$p_interaction), "", ifelse(stat$p_interaction < 0.001, "***",
+              ifelse(stat$p_interaction < 0.01, "**", ifelse(stat$p_interaction < 0.05, "*", "ns"))))
+print(stat)
+write.csv(stat, file.path(out_dir, "S6E_pvalues.csv"), row.names = FALSE)
+
+ann <- summ %>% group_by(id) %>% summarise(top = max(avg + se), .groups = "drop") %>%
+  left_join(stat, by = "id") %>% mutate(y = top * 1.12, id = factor(id, levels = genes))
+
+s6e <- ggplot(summ, aes(condition, avg, fill = condition)) +
+  geom_col(width = 0.7) +
+  geom_errorbar(aes(ymin = avg - se, ymax = avg + se), width = 0.3) +
+  geom_segment(data = ann, aes(x = 1, xend = 4, y = y, yend = y), inherit.aes = FALSE) +
+  geom_segment(data = ann, aes(x = 1, xend = 1, y = y, yend = y * 0.97), inherit.aes = FALSE) +
+  geom_segment(data = ann, aes(x = 4, xend = 4, y = y, yend = y * 0.97), inherit.aes = FALSE) +
+  geom_text(data = ann, aes(x = 2.5, y = y, label = label), inherit.aes = FALSE, vjust = -0.3, size = 4) +
+  scale_fill_manual(values = setNames(cond_cols, cond_labels)) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.2))) +
+  facet_wrap(~id, nrow = 1, scales = "free_y") +
+  labs(y = "Expression (CPM)", x = NULL) +
+  theme_bw() +
+  theme(legend.position = "none", axis.text.x = element_text(angle = 40, hjust = 1),
+        strip.background = element_rect(fill = "grey40"), strip.text = element_text(colour = "white", face = "bold"),
+        panel.grid = element_blank())
+s6e
+ggsave(file.path(out_dir, "S6E_regenerated.pdf"), s6e, width = 7, height = 3.2)
+```
+
+# 7. Record versions
+
+```{r session}
+writeLines(capture.output(sessionInfo()), file.path(out_dir, "sessionInfo_S6DE.txt"))
+sessionInfo()
+```
