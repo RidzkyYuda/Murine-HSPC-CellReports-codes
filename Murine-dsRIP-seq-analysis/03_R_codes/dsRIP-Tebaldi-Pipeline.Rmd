@@ -5,15 +5,6 @@ editor_options:
   chunk_output_type: inline
 ---
 
-Purpose: regenerate Figure S6D (Venn of Selection 1 / Selection 2), Table S5, and Figure S6E
-from the raw featureCounts matrices, in ONE script. The statistics (filterByExpr, TMM,
-glmQLFit/glmQLFTest, contrasts, class rules) are copied unchanged from
-`2025-09-12_Mouse_BM_dsRIP_Analysis_Tebaldi_Protocol.rmd`, so results should equal the saved
-selection1/selection2 tables. Check chunk "validation" before using any numbers.
-
-Run with the working directory = this project folder (contains `countmatrix/`).
-Written 2026-12-10; NOT yet executed (no R in the authoring environment): run it and read the validation output.
-
 ```{r setup}
 suppressPackageStartupMessages({
   library(tidyverse)
