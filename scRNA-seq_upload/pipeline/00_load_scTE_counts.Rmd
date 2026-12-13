@@ -1,0 +1,92 @@
+---
+title: "00 - Load scTE count matrices (.h5ad) and build the merged Seurat object"
+author: "Ridzky Yuda, Ph.D."
+output:
+  html_document:
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+source("../R/config.R"); source("../R/helpers.R")
+```
+
+# Purpose
+
+Convert the five scTE (gene + transposable-element) count matrices of the LSK libraries
+(RY22, RY23, RY26, RY33, RY36; AnnData `.h5ad`) into Seurat objects and merge them into one object.
+
+* Input: `<h5ad_dir>/LSK_<library>/LSK_<library>.h5ad` (scTE output; produced by the shell scripts in
+  `scRNA-seq/ScriptToProcessSCTE/`: `scTE.LSK-RY22.sh` etc.; one folder per library).
+* Output (in `data_dir`, see `R/config.R`):
+  * `LSK.merged.seurat.object.rds` (= `obj_files$merged`; the input of `01_qc_filtering.Rmd`)
+  * `RY22.seurat.object.rds` ... `RY36.seurat.object.rds` (individual converted libraries, not used downstream)
+
+```{r libraries}
+# Required packages (install beforehand, not run here):
+#   Seurat (v5 API: LayerData), sceasy, anndata (+ python anndata via reticulate), dplyr
+library(Seurat)
+library(sceasy)
+library(anndata)
+library(dplyr)
+```
+
+```{r paths}
+# Folder with the scTE output; one sub-folder LSK_<library>/ per library. Set the environment variable
+# SCRNA_H5AD or edit the default here.
+h5ad_dir  <- Sys.getenv("SCRNA_H5AD", unset = file.path(repo_root, "scTE_output"))
+libraries <- sample_table$library        # "RY22" "RY23" "RY26" "RY33" "RY36"
+```
+
+# Create one Seurat object per library
+
+The original notebook repeated the same block once per library; it is collapsed into a function.
+For each library the .h5ad is converted with sceasy, nCount_RNA / nFeature_RNA are (re)calculated, the cell
+barcode column is replaced by the library name (`orig.ident`) and a clean Seurat object `<library>_sample`
+is created from the raw counts.
+
+```{r load_libraries}
+load_scTE_library <- function(lib) {
+  h5ad <- file.path(h5ad_dir, paste0("LSK_", lib), paste0("LSK_", lib, ".h5ad"))
+  # load h5ad and convert into Seurat object
+  obj <- sceasy::convertFormat(h5ad, from = "anndata", to = "seurat",
+                               outFile = tempfile(fileext = ".rds"))   # original: outFile = 'filename.rds'
+  nCount_RNA   <- colSums(x = obj, slot = "counts")                            # calculate nCount_RNA
+  nFeature_RNA <- colSums(x = LayerData(obj, layer = "counts") > 0)            # calculate nFeature_RNA
+  obj@meta.data <- cbind(obj@meta.data, nCount_RNA, nFeature_RNA)              # add both to the metadata
+  obj@meta.data[["name"]] <- lib                                               # replace barcode column "name" by the library name
+  colnames(obj@meta.data)[1] <- "orig.ident"                                   # rename "name" -> "orig.ident"
+  print(head(obj@meta.data))                                                   # check the result
+  # NOTE: meta.data below is a character vector (as in the original code), not a data.frame;
+  #       Seurat only uses it to attach (possibly empty) metadata. orig.ident is set through project = lib.
+  sample_obj <- CreateSeuratObject(counts = LayerData(obj, assay = "RNA", layer = "counts"),
+                                   project = lib,
+                                   meta.data = c("orig.ident", "nCount_RNA", "nFeature_RNA"))
+  list(full = obj, sample = sample_obj)
+}
+
+lib_objs <- setNames(lapply(libraries, load_scTE_library), libraries)
+```
+
+# Merge the libraries
+
+```{r merge}
+# Merge the individual libraries; cell names get the prefix "<library>_" (used in 01 to assign sample/group)
+merged.seurat <- merge(x = lib_objs[["RY22"]]$sample,
+                       y = lapply(lib_objs[c("RY23", "RY26", "RY33", "RY36")], `[[`, "sample"),
+                       add.cell.id = c("RY22", "RY23", "RY26", "RY33", "RY36"))
+merged.seurat
+```
+
+# Save
+
+```{r save}
+saveRDS(merged.seurat, file = obj_path("merged"))     # LSK.merged.seurat.object.rds
+for (lib in libraries) {
+  saveRDS(lib_objs[[lib]]$full, file = file.path(data_dir, paste0(lib, ".seurat.object.rds")))
+}
+```
+
+```{r session_info}
+sessionInfo()
+```
