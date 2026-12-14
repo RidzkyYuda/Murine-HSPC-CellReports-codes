@@ -1,7 +1,7 @@
 # Chronic alcohol exposure drives inflammaging and transposon derepression in hematopoietic stem progenitor cells
 
 Analysis code for the manuscript *Chronic alcohol exposure drives inflammaging and transposon derepression in hematopoietic
-stem progenitor cells* (Yuda et al., Cell Reports). The repository contains the code for the single-cell, chromatin
+stem progenitor cells* (Yuda et al.). Preprint: bioRxiv, <https://doi.org/10.64898/2025.12.25.696246>. The repository contains the code for the single-cell, chromatin
 accessibility, dsRNA-IP and bulk RNA-seq analyses, organised by assay. Each folder has its own README with the steps,
 parameters, inputs and the figure panels it relates to.
 
@@ -13,7 +13,6 @@ parameters, inputs and the figure panels it relates to.
 | [`scATACseq/`](scATAC-seq/) | Single-cell ATAC-seq of LSK cells (10x Genomics); ArchR | Mouse, mm10 | Fig 5E-M; S8, S9, S11A |
 | [`dsRIPseq/`](Murine-dsRIP-seq-analysis/) | dsRNA immunoprecipitation (J2-RIP) sequencing of bone marrow; genes and TEs | Mouse, mm10 | Fig 5C; S6C-E |
 | [`bulkRNAseq_human/`](Human_CD34+_bulkRNAseq/) | Bulk RNA-seq of human bone-marrow CD34+ cells treated with 0 or 50 mM alcohol; TEtranscripts, DESeq2 | Human, GRCh38 | Fig 7C |
-
 Groups used throughout: YC = young control, YA = young alcohol, OC = old control, OA = old alcohol.
 
 ## How the folders are organised
