@@ -1,0 +1,147 @@
+---
+title: "02 - SCTransform, cell-cycle scoring and CCA integration"
+author: "Ridzky Yuda, Ph.D."
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+source("../R/config.R"); source("../R/helpers.R")
+```
+
+# Purpose
+
+Normalise the filtered object with SCTransform (v2), score the cell-cycle phase, inspect the data before
+integration and integrate the libraries (CCA, Seurat v5 `IntegrateLayers`).
+
+* Input: `obj_files$filtered` (`HSPC_filtered_seurat_object.rds`, from `01_qc_filtering.Rmd`).
+  The object is a merged Seurat v5 object with one counts layer per library (RY22, RY23, RY26, RY33, RY36);
+  SCTransform therefore fits one model per layer and `IntegrateLayers` integrates across these five libraries.
+* Output (in `data_dir`):
+  * `obj_files$sct` = `HSPC_SCT_seurat_data.rds` (SCTransformed)
+  * `Sphase.genes.rds`, `G2Mphase.genes.rds` (cell-cycle gene lists)
+  * `obj_files$cc_scored` = `HSPC_SCtransformed_CC.Score.rds` (SCT + CellCycleScoring)
+  * `obj_files$integrated` = `IntegratedHSPCwithCC.Score.rds` (CCA-integrated; **input of 03_clustering_annotation.Rmd**)
+  * `IntegratedHSPCwithCC.Score.PCA.UMAP.rds` (preliminary 20-PC / resolution 0.4 clustering used only to check the
+    integration; NOT read by any later step - final clustering is done in 03)
+
+```{r libraries}
+# Required packages (install beforehand, not run here):
+#   Seurat (v5), sctransform, glmGamPoi (BiocManager), ggplot2, dplyr, RCurl, AnnotationHub, ensembldb
+library(Seurat)
+library(sctransform)
+library(glmGamPoi)
+library(ggplot2)
+library(dplyr)
+library(RCurl)
+library(AnnotationHub)
+library(ensembldb)
+```
+
+# SCTransform normalisation
+
+```{r load}
+HSPCfiltered <- readRDS(obj_path("filtered"))
+options(future.globals.maxSize = 10000 * 1024^10)   # original setting (large-memory node on Biowulf)
+```
+
+```{r sctransform}
+# SCTransform v2 without regressing out mitochondrial reads
+HSPC_SCtransformed <- SCTransform(HSPCfiltered, vst.flavor = "v2")
+saveRDS(HSPC_SCtransformed, obj_path("sct"))      # HSPC_SCT_seurat_data.rds
+```
+
+# Cell-cycle gene lists (mouse)
+
+```{r cc_genes}
+# Mouse cell-cycle genes from the HBC tinyatlas: https://github.com/hbc/tinyatlas/tree/master/cell_cycle
+cc_file <- getURL("https://raw.githubusercontent.com/hbc/tinyatlas/master/cell_cycle/Mus_musculus.csv")
+cell_cycle_genes <- read.csv(text = cc_file)
+
+# Ensembl gene annotation (latest Mus musculus EnsDb in AnnotationHub) to convert Ensembl IDs to gene symbols
+ah <- AnnotationHub()
+ahDb <- query(ah, pattern = c("Mus musculus", "EnsDb"), ignore.case = TRUE)
+id <- ahDb %>% mcols() %>% rownames() %>% tail(n = 1)     # latest annotation
+edb <- ah[[id]]
+annotations <- genes(edb, return.type = "data.frame")
+annotations <- annotations %>%
+  dplyr::select(gene_id, gene_name, seq_name, gene_biotype, description)
+
+# gene symbols of the S and G2/M phase genes
+cell_cycle_markers <- dplyr::left_join(cell_cycle_genes, annotations, by = c("geneID" = "gene_id"))
+s_genes <- cell_cycle_markers %>% dplyr::filter(phase == "S") %>% pull("gene_name")
+g2m_genes <- cell_cycle_markers %>% dplyr::filter(phase == "G2/M") %>% pull("gene_name")
+
+saveRDS(s_genes,   file.path(data_dir, "Sphase.genes.rds"))
+saveRDS(g2m_genes, file.path(data_dir, "G2Mphase.genes.rds"))
+```
+
+# Cell-cycle scoring
+
+```{r cc_scoring}
+HSPC_SCtransformed_CC.Score <- CellCycleScoring(HSPC_SCtransformed, s.features = s_genes,
+                                                g2m.features = g2m_genes, set.ident = TRUE)
+head(HSPC_SCtransformed_CC.Score)
+saveRDS(HSPC_SCtransformed_CC.Score, obj_path("cc_scored"))      # HSPC_SCtransformed_CC.Score.rds
+```
+
+```{r cc_qc}
+# distribution of cell-cycle markers
+RidgePlot(HSPC_SCtransformed_CC.Score, features = c("Pcna", "Top2a", "Mcm6", "Mki67"), ncol = 2)
+
+# PCA on the cell-cycle genes: cells separate by phase
+HSPC_SCtransformed_CC.Score.withPCA <- RunPCA(HSPC_SCtransformed_CC.Score, features = c(s_genes, g2m_genes))
+DimPlot(HSPC_SCtransformed_CC.Score.withPCA)
+```
+
+# Check before integration
+
+```{r pre_integration_qc}
+HSPCwithCC.Score <- RunPCA(HSPC_SCtransformed_CC.Score)
+ElbowPlot(HSPCwithCC.Score)
+DimHeatmap(HSPCwithCC.Score, reduction = "pca", cells = 500, balanced = T, dims = 1:10)   # 500 cells, PCs 1-10
+
+# Based on that assessment 10 PCs were used for this (pre-integration, QC-only) clustering / UMAP
+HSPCwithCC.Score <- FindNeighbors(HSPCwithCC.Score, dims = 1:10, reduction = "pca")
+HSPCwithCC.Score <- FindClusters(HSPCwithCC.Score, resolution = c(0.7), cluster.name = "unintegrated_clusters")
+HSPCwithCC.Score <- RunUMAP(HSPCwithCC.Score, dims = 1:10)
+
+DimPlot(HSPCwithCC.Score, reduction = "umap", group.by = c("sample", "seurat_clusters"))   # by sample and cluster
+DimPlot(HSPCwithCC.Score, reduction = "umap", split.by = c("sample"))                       # split by sample
+DimPlot(HSPCwithCC.Score, reduction = "umap", split.by = c("group"))                        # split by condition
+```
+
+# Integration
+
+```{r integration}
+# CCA integration across the per-library layers of the SCT assay (Seurat v5).
+# (An older Seurat v4-style SplitObject / PrepSCTIntegration / IntegrateData version was commented out in the original and is removed.)
+IntegratedHSPCwithCC.Score <- IntegrateLayers(object = HSPCwithCC.Score, method = CCAIntegration,
+                                              normalization.method = "SCT", verbose = F)
+saveRDS(IntegratedHSPCwithCC.Score, obj_path("integrated"))      # IntegratedHSPCwithCC.Score.rds
+```
+
+# Check after integration (preliminary clustering; superseded by 03)
+
+```{r post_integration_qc}
+# new object so the saved integrated object is not overwritten
+IntegratedHSPCwithCC.Score.PCA <- RunPCA(IntegratedHSPCwithCC.Score)
+ElbowPlot(IntegratedHSPCwithCC.Score.PCA)
+
+# 20 PCs, resolution 0.4  (NOTE: the final clusters used for annotation are generated in 03 with 15 dims of
+# "integrated.dr" and resolution 1.2)
+IntegratedHSPCwithCC.Score.PCA <- FindNeighbors(IntegratedHSPCwithCC.Score.PCA, dims = 1:20, reduction = "pca")
+IntegratedHSPCwithCC.Score.PCA <- FindClusters(IntegratedHSPCwithCC.Score.PCA, resolution = 0.4)
+IntegratedHSPCwithCC.Score.PCA <- RunUMAP(IntegratedHSPCwithCC.Score.PCA, dims = 1:20, reduction = "integrated.dr")
+
+DimPlot(IntegratedHSPCwithCC.Score.PCA, reduction = "umap", label = T, group.by = c("sample", "seurat_clusters"))
+DimPlot(IntegratedHSPCwithCC.Score.PCA, reduction = "umap", label = T, split.by = c("sample"))
+# distribution of clusters over the cell-cycle phases
+DimPlot(IntegratedHSPCwithCC.Score.PCA, reduction = "umap", label = T, split.by = c("Phase"))
+
+saveRDS(IntegratedHSPCwithCC.Score.PCA, file.path(data_dir, "IntegratedHSPCwithCC.Score.PCA.UMAP.rds"))
+```
+
+```{r session_info}
+sessionInfo()
+```
