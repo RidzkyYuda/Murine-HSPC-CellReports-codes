@@ -1,0 +1,5668 @@
+---
+title: "RY35 scATAC peak calling"
+date: "2025-06-18"
+creator: RYuda
+output:
+  pdf_document: default
+  html_notebook: default
+  html_document:
+    df_print: paged
+editor_options: 
+  chunk_output_type: inline
+---
+
+#1 Things to do before starting
+```{r}
+#if (!requireNamespace("BSgenome.Mmusculus.UCSC.mm10", quietly = TRUE)) {
+ #   BiocManager::install("BSgenome.Mmusculus.UCSC.mm10")
+#}
+library(BSgenome.Mmusculus.UCSC.mm10)
+
+#install.packages("openxlsx")
+library(openxlsx)
+
+#install.packages("viridis")
+#BiocManager::install("rGREAT") # software to do GO analysis on ATAC-seq peaks
+library(rGREAT)
+library(rGREAT)
+library(msigdbr)
+library(clusterProfiler)
+library(org.Mm.eg.db)
+library(dplyr)
+#BiocManager::install("msigdbr") # software to do GO analysis on ATAC-seq peaks
+library(msigdbr)
+
+#BiocManager::install("rrvgo") # software to do GO analysis on ATAC-seq peaks
+library(rrvgo)
+#if (!requireNamespace("ChIPseeker", quietly = TRUE)) {
+#    BiocManager::install("ChIPseeker")
+#}
+library(ChIPseeker)
+
+if (!requireNamespace("TxDb.Mmusculus.UCSC.mm10.knownGene", quietly = TRUE)) {
+    BiocManager::install("TxDb.Mmusculus.UCSC.mm10.knownGene")
+}
+library(TxDb.Mmusculus.UCSC.mm10.knownGene)
+
+if (!requireNamespace("org.Mm.eg.db", quietly = TRUE)) {
+    BiocManager::install("org.Mm.eg.db")
+}
+library(org.Mm.eg.db)
+
+library(ArchR)
+set.seed(1)
+setwd("~/scratch4-mjung9/ryuda1/RY35_scATAC-seq_Analysis/ATAC_seq_peak_calling_by_clusters_2025-07-08/")
+addArchRLocking(locking = TRUE) # this setting should be make as TRUE to avoid subthreading that cause long runtime for arrow file generation 
+## Setting ArchRLocking to TRUE.
+addArchRThreads(threads = 1) # set default number of threads
+library(parallel)
+# based on the Cell Ranger output web summary, the reference genome used was mouse mm10
+#genome version must match the genome version that was used for alignment
+addArchRGenome("mm10")
+```
+
+#2 Load ArchR Project
+Load project hsc_aging_te_with_peak from ~/scratch4-mjung9/ryuda1/RY35_scATAC-seq_Analysis/ATAC_preprocessing_2025-06-18/hsc_aging_te_with_peak_proj. This folder contain ArchR project and Macs2-called peaks based on clusters. 
+```{r}
+hscAgingTe<-loadArchRProject(path = "/scratch4/mjung9/ryuda1/RY35_scATAC-seq_Analysis/ATAC_preprocessing_2025-06-18/hsc_aging_te_proj/")
+
+
+hscAgingTe <-saveArchRProject(ArchRProj = hscAgingTe, outputDirectory = "hscAgingTEprojSaved", load = T)
+```
+
+#3 Plot genescores of selected genes indentify HSPC population
+this will help to visualize cluster markers and help in cluster grouping and annotation
+```{r}
+library(ggplot2)
+library(viridis)
+library(cowplot)
+
+markerGenes <- c(
+  "Slamf1","Procr","Mecom","Meis1","Pdzk1ip1","Mpl","Hlf","Adgrl4","Spns2","Ctla2a",
+  "Mn1","Gm5111","Ccl3","Il12a","Bcl2l11","Flt3","Wfdc17","Notch1","Ly86","Clec12a",
+  "Siglech","Slpi","Pld4","Nucb2","Tmem229b","Kif11","Aurkb","Pbk","Nusap1","Selp",
+  "Ifitm1","Hlf","Cd48","Gata1","Gata2","Itga2b","Itgb3","Pf4","Selp","Neo1","Cd34"
+)
+
+# Add weights only once
+hscAgingTe <- addImputeWeights(hscAgingTe)
+
+# Generate all UMAP plots at once — result is a named list
+umapPlots <- plotEmbedding(
+  ArchRProj = hscAgingTe, 
+  colorBy = "GeneScoreMatrix", 
+  name = markerGenes, 
+  embedding = "UMAP",
+  imputeWeights = getImputeWeights(hscAgingTe),
+  returnPlotList = TRUE
+)
+
+# Check names to be sure
+names(umapPlots)
+```
+ploting and saving the plots
+```{r}
+#ploting each umap
+for (gene in names(umapPlots)) {
+  print(umapPlots[[gene]] + ggtitle(gene))
+  Sys.sleep(1)  # pause to view
+}
+
+#saving each umap
+out_dir <- "umap_gene_plots"
+dir.create(out_dir, showWarnings = FALSE)
+
+for (gene in names(umapPlots)) {
+  ggsave(
+    filename = file.path(out_dir, paste0("UMAP_", gene, ".pdf")),
+    plot = umapPlots[[gene]],
+    width = 5, height = 5
+  )
+}
+
+```
+
+#3 Check if we have column with cluster_condition information
+```{r}
+hscAgingTe@cellColData %>% head()
+```
+
+
+#4 Peak calling using MACS2 for the original clusters (21 clusters)
+cek if macs2 peak caller is already installed and accesible
+```{bash}
+macs2 --version
+```
+Check how many cells per clusters are present
+```{r}
+table(hscAgingTe$Clusters)
+```
+
+Add coverage summaries and call peaks for the original clusters
+```{r}
+hscAgingTe<- addGroupCoverages(
+  ArchRProj = hscAgingTe,
+  groupBy = "Clusters",
+  minCells = 50, # set the minimum cell threshold to avoid calling peaks on cluster that has too few number of cells
+  force = TRUE
+)
+
+pathToMacs2 <-findMacs2()
+hscAgingTe<- addReproduciblePeakSet(
+  ArchRProj = hscAgingTe,
+  groupBy = "Clusters",
+  pathToMacs2 = pathToMacs2,
+  extendSummits = 250,
+  minCells = 50,
+  force = TRUE
+)
+
+```
+
+Check the peak set:
+```{r}
+peakSet<- getPeakSet(hscAgingTe)
+peakSet # should be a GRanges object
+length(peakSet)
+```
+
+```{r}
+hscAgingTe<-saveArchRProject(ArchRProj = hscAgingTe, outputDirectory = "hscAgingTEprojSaved")
+```
+
+#5 Add PeakSets to matrix
+```{r}
+hscAgingTe2<-addPeakMatrix(hscAgingTe)
+```
+
+```{r}
+hscAgingTe2<-saveArchRProject(ArchRProj = hscAgingTe2, outputDirectory = "hscAgingTE2projSaved")
+```
+
+#6 Differential accessibility analysis of peaks
+here, i did differential accessibility of peaks comparing OA vs OC for each cluster
+#loop over cluster to get differentially accessible peaks
+```{r}
+
+library(ArchR)
+
+clusters <- unique(hscAgingTe2$Clusters)
+marker_list <- list()
+
+for (clust in clusters) {
+  
+  test_group <- paste0(clust, "_Old alcohol")
+  bgd_group  <- paste0(clust, "_Old control")
+  
+  n_test <- sum(hscAgingTe2$ClusterCondition == test_group)
+  n_bgd  <- sum(hscAgingTe2$ClusterCondition == bgd_group)
+  
+  cat(sprintf("\nCluster %s: %s=%d | %s=%d\n", 
+              clust, test_group, n_test, bgd_group, n_bgd))
+  
+  if (n_test == 0 || n_bgd == 0) {
+    cat("⚠️  Skipping due to missing cells in one or both groups.\n")
+    next
+  }
+  
+  res <- getMarkerFeatures(
+    ArchRProj   = hscAgingTe2,
+    useMatrix   = "PeakMatrix",
+    groupBy     = "ClusterCondition",
+    useGroups   = test_group,
+    bgdGroups   = bgd_group,
+    bias        = c("TSSEnrichment", "log10(nFrags)"),
+    testMethod  = "wilcoxon"
+  )
+  
+  sig_peaks <- getMarkers(res, cutOff = "Pval <= 0.001 & abs(Log2FC) >= 0.58")
+  
+  if (!is.null(sig_peaks[[1]]) && nrow(sig_peaks[[1]]) > 0) {
+    cat(sprintf("✅ Found %d significant peaks.\n", nrow(sig_peaks[[1]])))
+  } else {
+    cat("⚠️  No significant peaks found.\n")
+  }
+  
+  marker_list[[clust]] <- sig_peaks
+}
+
+```
+# extract peak matrix
+```{r}
+groupSE <- getGroupSE(
+  ArchRProj = hscAgingTe2,
+  useMatrix = "PeakMatrix",
+  groupBy   = "ClusterCondition"
+)
+```
+
+# Run heatmap of marker peaks from all the clusters
+```{r}
+library(GenomicRanges)
+library(SummarizedExperiment)
+library(pheatmap)
+col_order<-c("C1_Old alcohol", "C2_Old control", "C2_Old alcohol",
+                   "C3_Old control", "C3_Old alcohol", "C4_Old control", "C4_Old alcohol",
+                   "C5_Old control", "C5_Old alcohol", "C6_Old control", "C6_Old alcohol",
+                   "C7_Old control", "C7_Old alcohol", "C8_Old control", "C8_Old alcohol",
+                   "C9_Old control", "C9_Old alcohol", "C10_Old control", "C10_Old alcohol",
+                   "C11_Old control", "C11_Old alcohol", "C12_Old control", "C12_Old alcohol", 
+                   "C13_Old control", "C13_Old alcohol", "C14_Old control", "C14_Old alcohol",
+                   "C15_Old control", "C15_Old alcohol", "C16_Old control", "C16_Old alcohol",
+                   "C17_Old control", "C17_Old alcohol", "C18_Old control", "C18_Old alcohol",
+                   "C19_Old control", "C19_Old alcohol", "C20_Old control", "C20_Old alcohol",
+                   "C21_Old control", "C21_Old alcohol")
+
+ # Define your custom colors
+cluster_colors <- c("C1" = "#c795c3", "C2" = "#377EB8", "C3" = "#2abd09","C4" = "#121210","C5" = "#923849", "C6" = "#05f2b6", "C7" = "#d19945", "C8" = "#e37814", "C9" = "#2ab842", "C10" = "#10c4bb", "C11" = "#fce303", "C12" = "#eba3a2", "C13" = "#c109e6", "C14" = "#dbd5c8", "C15" = "#f5050d", "C16" = "#6a05f7", "C17" = "#0515f7", "C18" = "#f5f593", "C19" = "#fcc868", "C20" = "#fc9e68", "C21" = "#d5fc68"
+)
+
+plotMarkerHeatmap_ByCoords <- function(marker_list, groupSE, assay_name = "PeakMatrix", 
+                                        cluster_order = NULL, column_order = NULL,
+                                        scale_rows = TRUE, heatmap_title = "Marker Peaks Heatmap",
+                                        annotate_columns = TRUE) {
+  all_norm_matrices <- list()
+  
+  # Iterate through clusters in desired order
+  clusters <- names(marker_list)
+  if (!is.null(cluster_order)) {
+    clusters <- intersect(cluster_order, clusters)
+  }
+  
+  message(sprintf("Processing %d clusters...", length(clusters)))
+  
+  for (clust in clusters) {
+    message(sprintf("Cluster: %s", clust))
+    df <- marker_list[[clust]][[1]]
+    
+    marker_gr <- GRanges(
+      seqnames = df$seqnames,
+      ranges   = IRanges(start = df$start, end = df$end)
+    )
+    
+    group_rd <- rowData(groupSE)
+    group_gr <- GRanges(
+      seqnames = group_rd$seqnames,
+      ranges   = IRanges(start = group_rd$start, end = group_rd$end)
+    )
+    
+    hits <- findOverlaps(marker_gr, group_gr, type = "equal")
+    matched_indices <- integer(length(marker_gr))
+    matched_indices[queryHits(hits)] <- subjectHits(hits)
+    valid_indices <- matched_indices[matched_indices > 0]
+    
+    if (length(valid_indices) == 0) {
+      warning(sprintf("No matching peaks found in groupSE for cluster %s", clust))
+      next
+    }
+    
+    mat <- assay(groupSE, assay_name)
+    subset_mat <- mat[valid_indices, , drop = FALSE]
+    norm_mat <- log2(subset_mat + 1)
+    
+    rownames(norm_mat) <- paste0(seqnames(marker_gr[matched_indices > 0]), ":", 
+                                 start(marker_gr[matched_indices > 0]), "-", 
+                                 end(marker_gr[matched_indices > 0]), "_", clust)
+    
+    all_norm_matrices[[clust]] <- norm_mat
+  }
+  
+  if (length(all_norm_matrices) == 0) {
+    stop("No clusters produced a matrix — check marker_list and groupSE.")
+  }
+  
+  combined_mat <- do.call(rbind, all_norm_matrices)
+  
+  message(sprintf("Combined matrix: %d peaks x %d groups", 
+                  nrow(combined_mat), ncol(combined_mat)))
+  
+  # Reorder columns
+  if (!is.null(column_order)) {
+    if (!all(column_order %in% colnames(combined_mat))) {
+      stop("Some column_order names are not present in the matrix columns.")
+    }
+    combined_mat <- combined_mat[, column_order, drop = FALSE]
+    cluster_cols <- FALSE
+  } else {
+    cluster_cols <- TRUE
+  }
+  
+  # Build annotation
+  annotation_col <- NULL
+  annotation_colors <- NULL
+  if (annotate_columns) {
+    colnames_split <- do.call(rbind, strsplit(colnames(combined_mat), "_"))
+    annotation_col <- data.frame(
+      Cluster = colnames_split[, 1],
+      Condition = colnames_split[, 2],
+      row.names = colnames(combined_mat)
+    )
+    annotation_colors <- list(
+      Cluster = cluster_colors,
+      Condition = setNames(c("grey", "orange"), c("Old control", "Old alcohol"))
+    )
+  }
+  
+  # Plot
+  library(viridisLite)
+  # generate the color palette
+  viridis_colors <- viridis(100)
+  # set your desired range
+  value_range <- c(-2, 2)  # cap at [-1, 1] no matter the data
+  # create a sequence of break points
+  breaks <- seq(value_range[1], value_range[2], length.out = 101)
+  
+  pheatmap(
+    combined_mat,
+    scale = if (scale_rows) "row" else "none",
+    cluster_rows = TRUE,
+    cluster_cols = cluster_cols,
+    show_rownames = FALSE,
+    annotation_col = annotation_col,
+    annotation_colors = annotation_colors,
+    main = heatmap_title,
+    color = viridis_colors,
+    breaks = breaks
+  )
+  
+  invisible(combined_mat)
+}
+
+dapeaks<-plotMarkerHeatmap_ByCoords(
+  marker_list = marker_list,
+  groupSE = groupSE,
+  assay_name = "PeakMatrix",
+  column_order = col_order,
+  heatmap_title = "Differentially accesible peaks",
+  annotate_columns = TRUE
+)
+
+ggsave("DA_peaks_all_clusters.pdf", print(dapeaks), device=cairo_pdf,width = 9, height = 6, units = c("in"))
+```
+# Run heatmap of cluster C5 and C6
+```{r}
+groupSE_hsc <- groupSE[, c("C5_Old control", "C5_Old alcohol", "C6_Old control", "C6_Old alcohol")]
+
+hscselectedpeaks <- list(
+  C5 = marker_list$C5,
+  C6 = marker_list$C6
+)
+
+
+plotMarkerHeatmap_ByCoords(
+  marker_list = hscselectedpeaks,
+  groupSE = groupSE_hsc,
+  assay_name = "PeakMatrix",
+  heatmap_title = "Differentially accessible peaks in HSC clusters",
+  annotate_columns = TRUE
+)
+
+```
+
+
+
+```{r}
+hscAgingTe3<-saveArchRProject(ArchRProj = hscAgingTe2, outputDirectory = "hscAgingTE3projSaved", load = TRUE)
+```
+#~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#7 Perform integration with Seurat object to determine clusters in ArchProject
+# unconstrained integration
+```{r}
+library(Seurat)
+library(SeuratObject)
+#Integration with scRNA-seq
+seRNA <- readRDS("~/scratch4-mjung9/ryuda1/RY27_LSK_scRNA-seq_scTE/2024-10-27_scTE_New_UMAP3_Analysis/SeuratAllCluster.rds")
+
+seRNA_oldsubs<-subset(seRNA, group %in% c("Old control", "Old alcohol"))
+DefaultAssay(seRNA_oldsubs) <- "RNA"
+
+DimPlot(seRNA_oldsubs)
+seRNA$CellType <- as.character(seRNA_oldsubs$CellType)
+table(seRNA_oldsubs$CellType)
+
+hscAgingTE3 <- addGeneIntegrationMatrix(ArchRProj = hscAgingTe3, useMatrix = "GeneScoreMatrix", matrixName = "GeneIntegrationMatrix", reducedDims = "IterativeLSI", seRNA = seRNA_oldsubs, addToArrow = FALSE, groupRNA = "CellType", nameCell = "predictedCell_un", nameGroup = "predictedGroup_un", nameScore = "predictedScore_un")
+```
+
+```{r}
+hscAgingTE3<-saveArchRProject(ArchRProj = hscAgingTE3, outputDirectory = "hscAgingTE3projSaved", load = TRUE)
+```
+
+# double checking if the results of the integration 
+```{r}
+# create confusion matrix (cM) that looks at the intersection of Clusters and predictedGroup_Un which contains the cell types as identified by scRNA-seq.
+cM <- as.matrix(confusionMatrix(hscAgingTE3$Clusters, hscAgingTE3$predictedGroup_un))
+preClust <- colnames(cM)[apply(cM, 1 , which.max)]
+cbind(preClust, rownames(cM)) #Assignments
+
+#preClust is a predicted cluster from unconstrained integration
+```
+```{r}
+# look at the scRNA-seq data which cell cluster labels are used in unconstrained integration
+unique(unique(hscAgingTE3$predictedGroup_un))
+```
+
+# Cluster redefining
+```{r}
+#for further asigning cluster in a more correct way, I also utilized genescore UMAP plots of many gene markers
+
+# C5 and C6 are similar in their Slamf1 and Cd48 expression. Thus, I put them as LT-HSC
+
+# C5 has more qHSC properties based on genescore UMAP
+
+# C6 has many similarities with C5 but it has more open chromatin and seems to be more myeloid bias based on the following genes Aurkb, Hlf, Meis1, Pdzk1ip1, and Mpl
+
+# C10 does seem to express low level cd48 and slamf1. Although, other clusters such as 2, 7, 8, 9, 11, 12, 13 were assigned as ST-HSC based on unconstrained integration, I do not include them as STHSC
+
+# here the C8 luster is identified as MPP2 because they  express CD150, CD48, CD34 but not CD135. Additionally, based on Pietras, MPP2 has more MkP biased and express megakaryocyte erytrhoid lineage genes. In this C8, I found this cluster express Pf4 and Gata1
+
+# Based on Ly86, Slpi, Nucb2, these clusters are MPP3. They should express Cd48, Cd34 but low Flt3 and no Cd150 11, 12, 13, 17
+
+# reassing cluster label
+# 1st  copy the Clusters into a new column of cellColData
+hscAgingTE3 <- addCellColData(
+  hscAgingTE3,
+  data = getCellColData(hscAgingTE3)$Clusters,
+  name = "Clusters2",
+  cells = rownames(getCellColData(hscAgingTE3)),
+  force = TRUE
+)
+
+# 2nd, define relabeling 
+new_labels<-c(
+  "C1" = "MDP",
+  "C2" = "ST_HSC",
+  "C3" = "CLP",
+  "C4" = "Unknown",
+  "C5" = "LT_HSC1",
+  "C6" = "LT_HSC2",
+  "C7" = "MPP2",
+  "C8" = "MEP",
+  "C9" = "MPP2",
+  "C10" = "ST_HSC",
+  "C11" = "MPP2",
+  "C12" = "MPP3",
+  "C13" = "MPP3",
+  "C14" = "GMP",
+  "C15" = "pDC_DC_prog",
+  "C16" = "CLP",
+  "C17" = "MPP3",
+  "C18" = "MPP4",
+  "C19" = "MEP",
+  "C20" = "B_cell_prog",
+  "C21" = "T_cell_prog"
+)
+
+# 3rd apply relabeling
+ccd <- getCellColData(hscAgingTE3)
+ccd$Clusters2 <- as.character(ccd$Clusters2) # avoid factor-level mess
+ccd$Clusters2 <- new_labels[ccd$Clusters2]
+
+# 4th write back
+hscAgingTE3 <- addCellColData(
+  hscAgingTE3,
+  data = ccd$Clusters2,
+  name = "Clusters2",
+  cells = rownames(ccd),
+  force = TRUE
+)
+
+
+```
+# UMAP wrapper code
+```{r}
+#5th plot UMAP
+library(ggplot2)
+library(ggrepel)
+
+plot_umap_sample <- function(
+  proj,
+  sample_name,
+  by = "Clusters2",
+  pt.size = 0.1,
+  legend_dot_size = NULL,
+  legend_text_size = 8,
+  legend_title_size = 9,
+  legend_key_size = 0.4,
+  legend_position = "right",
+  xlim_fixed = NULL,
+  ylim_fixed = NULL
+) {
+  if (!"Sample" %in% colnames(proj@cellColData)) {
+    stop("Sample metadata not found in ArchR project.")
+  }
+
+  # sensible legend dot size
+  if (is.null(legend_dot_size)) {
+    legend_dot_size <- min(2, pt.size * 10)
+  }
+
+  # Get UMAP embedding and metadata
+  umap_df <- getEmbedding(proj, embedding = "UMAP", returnDF = TRUE)
+  colnames(umap_df)[1:2] <- c("UMAP_1", "UMAP_2")
+
+  meta <- getCellColData(proj, select = c("Sample", by))
+  umap_df$Sample <- meta$Sample
+  umap_df$Cluster <- meta[[by]]
+
+  # Subset by sample
+  umap_df <- umap_df[umap_df$Sample == sample_name, ]
+  if (nrow(umap_df) == 0) stop("No cells found for the given sample.")
+
+  # Define colors & order
+  cluster_colors <- c(
+    "LT_HSC1" = "#e3d132",
+    "LT_HSC2" = "#e36789",
+    "ST_HSC" = "#5fc26f",
+    "MPP2" = "#600078",
+    "MPP3" = "#E3751C",
+    "MPP4" = "#99bd4b",
+    "GMP" = "#edbbe3",
+    "MDP" = "#E31A1C",
+    "CLP" = "#1F78B4",
+    "T_cell_prog" = "#ae5e93",
+    "B_cell_prog" = "#33A02C",
+    "pDC_DC_prog" = "#526317",
+    "MEP" = "#784620",
+    "Unknown" = "#A6CEE3"
+  )
+  desired_order <- names(cluster_colors)
+  umap_df$Cluster <- factor(umap_df$Cluster, levels = desired_order)
+
+  # Compute centroids
+  library(dplyr)
+  cluster_centroids <- umap_df %>%
+    group_by(Cluster) %>%
+    summarize(
+      UMAP_1 = mean(UMAP_1, na.rm = TRUE),
+      UMAP_2 = mean(UMAP_2, na.rm = TRUE)
+    )
+
+  # Build ggplot
+  p <- ggplot(umap_df, aes(x = UMAP_1, y = UMAP_2, color = Cluster)) +
+    geom_point(size = pt.size) +
+    geom_text_repel(
+      data = cluster_centroids,
+      aes(label = Cluster),
+      size = 2, fontface = "bold", color = "black",
+      show.legend = FALSE
+    ) +
+    scale_color_manual(values = cluster_colors) +
+    guides(color = guide_legend(override.aes = list(size = legend_dot_size))) +
+    coord_fixed(ratio = 1) +
+    theme_minimal() +
+    theme(
+      legend.text = element_text(size = legend_text_size),
+      legend.title = element_text(size = legend_title_size),
+      legend.key.size = grid::unit(legend_key_size, "cm"),
+      legend.position = legend_position
+    ) +
+    ggtitle(paste0("UMAP - ", sample_name))
+
+  # Apply x/y limits robustly
+  if (!is.null(xlim_fixed)) {
+    p <- p + scale_x_continuous(limits = xlim_fixed, expand = expansion(mult = 0.05))
+  }
+  if (!is.null(ylim_fixed)) {
+    p <- p + scale_y_continuous(limits = ylim_fixed, expand = expansion(mult = 0.05))
+  }
+
+  return(p)
+}
+
+```
+
+
+# global UMAP ploting
+```{r}
+library(ggplot2)
+library(ggrepel)
+library(dplyr)
+library(grid)
+
+plot_umap_all_samples <- function(
+  proj,
+  by = "Clusters2",
+  pt.size = 0.1,
+  legend_dot_size = NULL,
+  legend_text_size = 8,
+  legend_title_size = 9,
+  legend_key_size = 0.4,
+  legend_position = "right",
+  xlim_fixed = NULL,
+  ylim_fixed = NULL,
+  facet_by_sample = FALSE  # if TRUE, create faceted plot by sample
+) {
+  if (!"Sample" %in% colnames(proj@cellColData)) {
+    stop("Sample metadata not found in ArchR project.")
+  }
+
+  if (is.null(legend_dot_size)) {
+    legend_dot_size <- min(2, pt.size * 10)
+  }
+
+  # Get UMAP embedding
+  umap_df <- getEmbedding(proj, embedding = "UMAP", returnDF = TRUE)
+  colnames(umap_df)[1:2] <- c("UMAP_1", "UMAP_2")
+
+  meta <- getCellColData(proj, select = c("Sample", by))
+  umap_df$Sample <- meta$Sample
+  umap_df$Cluster <- meta[[by]]
+
+  # Define colors & order
+  cluster_colors <- c(
+    "LT_HSC1" = "#e3d132",
+    "LT_HSC2" = "#e36789",
+    "ST_HSC" = "#5fc26f",
+    "MPP2" = "#600078",
+    "MPP3" = "#E3751C",
+    "MPP4" = "#99bd4b",
+    "GMP" = "#edbbe3",
+    "MDP" = "#E31A1C",
+    "CLP" = "#1F78B4",
+    "T_cell_prog" = "#ae5e93",
+    "B_cell_prog" = "#33A02C",
+    "pDC_DC_prog" = "#526317",
+    "MEP" = "#784620",
+    "Unknown" = "#A6CEE3"
+  )
+  desired_order <- names(cluster_colors)
+  umap_df$Cluster <- factor(umap_df$Cluster, levels = desired_order)
+
+  # Compute centroids per cluster across all cells
+  cluster_centroids <- umap_df %>%
+    group_by(Cluster) %>%
+    summarize(
+      UMAP_1 = mean(UMAP_1, na.rm = TRUE),
+      UMAP_2 = mean(UMAP_2, na.rm = TRUE),
+      .groups = "drop"
+    )
+
+  # Build ggplot
+  p <- ggplot(umap_df, aes(x = UMAP_1, y = UMAP_2, color = Cluster)) +
+    geom_point(size = pt.size) +
+    geom_text_repel(
+      data = cluster_centroids,
+      aes(label = Cluster),
+      size = 2, fontface = "bold", color = "black",
+      show.legend = FALSE
+    ) +
+    scale_color_manual(values = cluster_colors) +
+    guides(color = guide_legend(override.aes = list(size = legend_dot_size))) +
+    coord_fixed(ratio = 1) +
+    theme_minimal() +
+    theme(
+      legend.text = element_text(size = legend_text_size),
+      legend.title = element_text(size = legend_title_size),
+      legend.key.size = grid::unit(legend_key_size, "cm"),
+      legend.position = legend_position
+    ) +
+    ggtitle("UMAP - All Samples")
+
+  if (!is.null(xlim_fixed)) {
+    p <- p + scale_x_continuous(limits = xlim_fixed, expand = expansion(mult = 0.05))
+  }
+  if (!is.null(ylim_fixed)) {
+    p <- p + scale_y_continuous(limits = ylim_fixed, expand = expansion(mult = 0.05))
+  }
+
+  # Optional faceting by sample
+  if (facet_by_sample) {
+    p <- p + facet_wrap(~Sample)
+  }
+
+  return(p)
+}
+
+all_sample_umap<-plot_umap_all_samples(hscAgingTE3, by = "Clusters2", pt.size = 0.1, legend_dot_size = NULL, xlim_fixed = c(-8, 15), ylim_fixed = c(-11, 5))
+
+ggsave("all_sample_UMAP_edited_annotations.pdf", print(all_sample_umap), device=cairo_pdf,width = 10, height = 6, units = c("in"))
+```
+
+
+#UMAP ploting
+```{r}
+
+RY41_UMAP_edited_after_mapping<-plot_umap_sample(hscAgingTE3, "RY41", pt.size = 0.1, legend_dot_size = 1, xlim_fixed = c(-8, 15), ylim_fixed = c(-11, 5)) 
+
+RY46_UMAP_edited_after_mapping<-plot_umap_sample(hscAgingTE3, "RY46", pt.size = 0.1, legend_dot_size = 1, xlim_fixed = c(-8, 15), ylim_fixed = c(-11, 5)) 
+
+ggsave("RY41_UMAP_edited_annotations.pdf", print(RY41_UMAP_edited_after_mapping), device=cairo_pdf,width = 10, height = 6, units = c("in"))
+
+ggsave("RY46_UMAP_edited_annotations.pdf", print(RY46_UMAP_edited_after_mapping), device=cairo_pdf,width = 10, height = 6, units = c("in"))
+```
+# Cell type proportion analysis
+```{r}
+library(ggplot2)
+library(dplyr)
+
+plot_celltype_proportions <- function(
+  proj,
+  by = "Clusters2",
+  cluster_colors = NULL
+) {
+  # sanity check
+  if (!"Condition" %in% colnames(proj@cellColData)) {
+    stop("Condition column not found in ArchR project.")
+  }
+  if (!by %in% colnames(proj@cellColData)) {
+    stop(paste0("Cell type column '", by, "' not found in ArchR project."))
+  }
+
+  # extract metadata
+  meta <- as.data.frame(getCellColData(proj, select = c("Condition", by)))
+  meta$Cluster <- meta[[by]]
+
+  # compute proportions
+  celltype_proportions <- meta %>%
+    group_by(Condition, Cluster) %>%
+    summarize(n = n(), .groups = "drop") %>%
+    group_by(Condition) %>%
+    mutate(proportion = n / sum(n)) %>%
+    ungroup()
+
+  # plot
+  p <- ggplot(celltype_proportions, aes(x = Cluster, y = proportion, fill = Condition)) +
+    geom_bar(stat = "identity", position = "stack") +
+    theme_minimal() +
+    labs(
+      x = "Cell Type",
+      y = "Proportion",
+      title = "Cell Type Proportions by Condition"
+    ) +
+    theme(
+      axis.text.x = element_text(angle = 45, hjust = 1)
+    )
+
+  # if custom condition colors
+  if (!is.null(cluster_colors)) {
+    p <- p + scale_fill_manual(values = cluster_colors)
+  }
+
+  return(p)
+}
+
+plot_celltype_proportions(
+  hscAgingTE3,
+  by = "Clusters2"
+)
+
+ggsave("celltype_proportions_plot1.pdf", plot = celltypeplot1, width = 8, height = 6)
+```
+
+
+```{r}
+library(dplyr)
+library(ggplot2)
+plot_celltype_proportions <- function(
+  proj,
+  by = "Clusters2",
+  cluster_colors = NULL,
+  desired_condition_order = NULL,
+  desired_cluster_order = NULL
+) {
+  # sanity check
+  if (!"Condition" %in% colnames(proj@cellColData)) {
+    stop("Condition column not found in ArchR project.")
+  }
+  if (!by %in% colnames(proj@cellColData)) {
+    stop(paste0("Cell type column '", by, "' not found in ArchR project."))
+  }
+
+  # extract metadata
+  meta <- as.data.frame(getCellColData(proj, select = c("Condition", by)))
+  meta$Cluster <- meta[[by]]
+
+  # reorder Condition if desired
+  if (!is.null(desired_condition_order)) {
+    meta$Condition <- factor(meta$Condition, levels = desired_condition_order)
+  }
+
+  # reorder Cluster if desired
+  if (!is.null(desired_cluster_order)) {
+    meta$Cluster <- factor(meta$Cluster, levels = desired_cluster_order)
+  }
+
+  # compute proportions
+  celltype_proportions <- meta %>%
+    group_by(Condition, Cluster) %>%
+    summarize(n = n(), .groups = "drop") %>%
+    group_by(Condition) %>%
+    mutate(proportion = n / sum(n)) %>%
+    ungroup()
+
+  # plot: stacked barplot
+  p <- ggplot(celltype_proportions, aes(x = Condition, y = proportion, fill = Cluster)) +
+    geom_bar(stat = "identity", position = "stack", color = "black") +
+    theme_minimal() +
+    labs(
+      x = "Condition",
+      y = "Proportion",
+      title = "Cell Type Composition by Condition"
+    ) +
+    theme(
+      axis.text.x = element_text(angle = 0, hjust = 0.5),
+      legend.title = element_text(size = 10),
+      legend.text = element_text(size = 8)
+    )
+
+  # ensure cluster_colors order matches cluster levels
+  if (!is.null(cluster_colors)) {
+    if (!is.null(desired_cluster_order)) {
+      cluster_colors <- cluster_colors[desired_cluster_order]
+    }
+    p <- p + scale_fill_manual(values = cluster_colors)
+  }
+
+  return(p)
+}
+
+```
+
+
+```{r}
+# define your desired cluster order
+desired_clusters <- c(
+  "LT_HSC1", "LT_HSC2", "ST_HSC",
+  "MPP2", "MPP3", "MPP4", 
+  "GMP", "MDP", "CLP", "T_cell_prog", 
+  "B_cell_prog", "pDC_DC_prog", "MEP", "Unknown"
+)
+
+# and desired condition order
+desired_conditions <- c("Old control", "Old alcohol")
+
+# and your cluster color palette
+cluster_colors <- c(
+  "LT_HSC1" = "#e3d132",
+  "LT_HSC2" = "#e36789",
+  "ST_HSC" = "#5fc26f",
+  "MPP2" = "#600078",
+  "MPP3" = "#E3751C",
+  "MPP4" = "#99bd4b",
+  "GMP" = "#edbbe3",
+  "MDP" = "#E31A1C",
+  "CLP" = "#1F78B4",
+  "T_cell_prog" = "#ae5e93",
+  "B_cell_prog" = "#33A02C",
+  "pDC_DC_prog" = "#526317",
+  "MEP" = "#784620",
+  "Unknown" = "#A6CEE3"
+)
+
+plotcelltype<-plot_celltype_proportions(
+  hscAgingTE3,
+  by = "Clusters2",
+  cluster_colors = cluster_colors,
+  desired_condition_order = desired_conditions,
+  desired_cluster_order = desired_clusters
+)
+
+ggsave("celltype_composition.pdf", plotcelltype, width = 6, height = 5)
+```
+#8 Create a new column combining cluster and condition
+```{r}
+# Create a new column combining cluster and condition
+hscAgingTE3$ClusterCondition2 <- paste0(hscAgingTE3$Clusters2, "_", hscAgingTE3$Condition)
+```
+
+#9 ploting gene activity score separated by condition
+```{r}
+# get embedding
+umap_df <- getEmbedding(hscAgingTE3, embedding = "UMAP", returnDF = TRUE)
+colnames(umap_df)[1:2] <- c("UMAP_1", "UMAP_2")
+
+#get metadata
+meta <- as.data.frame(getCellColData(hscAgingTE3, select = "Condition"))
+umap_df$Condition <- meta$Condition
+
+# subset for a one condition
+umap_df <- umap_df[umap_df$Condition == "Old control", ]
+cells_to_plot <- rownames(umap_df)
+
+# get gene scores for a subset of cells
+gene_scores <- getMatrixFromProject(hscAgingTE3, useMatrix = "GeneScoreMatrix")
+gene_score_mat <- assay(gene_scores)
+
+gene_of_interest <- "Selp"
+gene_vec <- gene_score_mat[gene_of_interest, cells_to_plot]
+
+rownames(gene_score_mat)  # to confirm gene names
+colnames(gene_score_mat)  # to confirm cell barcodes
+
+# build a dataframe
+umap_df$GeneScore <- gene_vec
+
+# plot umap
+library(ggplot2)
+
+ggplot(umap_df, aes(x = UMAP_1, y = UMAP_2, color = GeneScore)) +
+  geom_point(size = 0.1) +
+  scale_color_viridis_c(option = "magma") +
+  theme_minimal() +
+  labs(title = paste0("UMAP - ", gene_of_interest, " scores in Control"))
+
+```
+
+# add imput weight
+```{r}
+hscAgingTE3<- addImputeWeights(hscAgingTE3)
+```
+
+
+```{r}
+p1<-plotEmbedding(
+    hscAgingTE3,
+    colorBy = "GeneScoreMatrix",
+    name = "Ifitm1",
+    embedding = "UMAP",
+    imputeWeights = getImputeWeights(hscAgingTE3),
+    returnPlotList = TRUE
+) + ggplot2::facet_wrap(~hscAgingTE3$Condition)
+p1
+```
+#10 DA analysis of gene scores
+```{r}
+
+library(ArchR)
+
+clusters <- unique(hscAgingTE3$Clusters2)
+marker_gene_list <- list()
+
+for (clust in clusters) {
+  
+  test_group <- paste0(clust, "_Old alcohol")
+  bgd_group  <- paste0(clust, "_Old control")
+  
+  n_test <- sum(hscAgingTE3$ClusterCondition2 == test_group)
+  n_bgd  <- sum(hscAgingTE3$ClusterCondition2 == bgd_group)
+  
+  cat(sprintf("\nCluster %s: %s=%d | %s=%d\n", 
+              clust, test_group, n_test, bgd_group, n_bgd))
+  
+  if (n_test == 0 || n_bgd == 0) {
+    cat("⚠️  Skipping due to missing cells in one or both groups.\n")
+    next
+  }
+  
+  res <- getMarkerFeatures(
+    ArchRProj   = hscAgingTE3,
+    useMatrix   = "GeneScoreMatrix",
+    groupBy     = "ClusterCondition2",
+    useGroups   = test_group,
+    bgdGroups   = bgd_group,
+    bias        = c("TSSEnrichment", "log10(nFrags)"),
+    testMethod  = "wilcoxon"
+  )
+  
+  sig_peaks <- getMarkers(res, cutOff = "Pval <= 0.01 & abs(Log2FC) >= 1")
+  
+  if (!is.null(sig_peaks[[1]]) && nrow(sig_peaks[[1]]) > 0) {
+    cat(sprintf("✅ Found %d significant peaks.\n", nrow(sig_peaks[[1]])))
+  } else {
+    cat("⚠️  No significant peaks found.\n")
+  }
+  
+  marker_gene_list[[clust]] <- sig_peaks
+}
+
+```
+
+```{r}
+# extract gene matrix
+groupSEgenes <- getGroupSE(
+  ArchRProj = hscAgingTE3,
+  useMatrix = "GeneScoreMatrix",
+  groupBy   = "ClusterCondition2"
+)
+```
+## Heatmap ploting of DA gene scores accross 2 conditions FOR All clusters
+```{r}
+library(GenomicRanges)
+library(SummarizedExperiment)
+library(pheatmap)
+col_order<-c("MDP_Old alcohol", "LT_HSC1_Old control", "LT_HSC1_Old alcohol", "LT_HSC2_Old control", "LT_HSC2_Old alcohol",
+             "ST_HSC_Old control", "ST_HSC_Old alcohol", "MPP2_Old control", "MPP2_Old alcohol",
+             "MPP3_Old control", "MPP3_Old alcohol", "MPP4_Old control", "MPP4_Old alcohol",
+             "GMP_Old control", "GMP_Old alcohol","CLP_Old control", "CLP_Old alcohol",
+             "T_cell_prog_Old control", "T_cell_prog_Old alcohol", "B_cell_prog_Old control", "B_cell_prog_Old alcohol", "pDC_DC_prog_Old control", "pDC_DC_prog_Old alcohol", "MEP_Old control", "MEP_Old alcohol", "Unknown_Old control", "Unknown_Old alcohol"
+             )
+
+ # Define your custom colors
+
+cluster_colors <- c(
+    "LT_HSC1" = "#e3d132",
+    "LT_HSC2" = "#e36789",
+    "ST_HSC" = "#5fc26f",
+    "MPP2" = "#600078",
+    "MPP3" = "#E3751C",
+    "MPP4" = "#99bd4b",
+    "GMP" = "#edbbe3",
+    "MDP" = "#E31A1C",
+    "CLP" = "#1F78B4",
+    "T_cell_prog" = "#ae5e93",
+    "B_cell_prog" = "#33A02C",
+    "pDC_DC_prog" = "#526317",
+    "MEP" = "#784620",
+    "Unknown" = "#A6CEE3"
+  )
+
+```
+#### heatmap functions
+```{r}
+plotMarkerHeatmap_ByCoords <- function(
+  marker_gene_list,
+  groupSE,
+  assay_name = "GeneScoreMatrix",
+  cluster_order = NULL,
+  column_order = NULL,
+  scale_rows = TRUE,
+  heatmap_title = "Marker Genes Heatmap",
+  annotate_columns = TRUE,
+  respect_strand = FALSE,
+  pdf_file = NULL,
+  pdf_width = 12,
+  pdf_height = 10
+) {
+  library(GenomicRanges)
+  library(SummarizedExperiment)
+  library(viridisLite)
+  library(pheatmap)
+
+  all_norm_matrices <- list()
+  
+  # Decide cluster order
+  clusters <- names(marker_gene_list)
+  if (!is.null(cluster_order)) {
+    clusters <- intersect(cluster_order, clusters)
+  }
+  
+  message(sprintf("Processing %d clusters...", length(clusters)))
+  
+  group_rd <- rowData(groupSE)
+  group_gr <- GRanges(
+    seqnames = group_rd$seqnames,
+    ranges   = IRanges(
+      start = pmin(group_rd$start, group_rd$end),
+      end   = pmax(group_rd$start, group_rd$end)
+    ),
+    strand   = if ("strand" %in% colnames(group_rd)) {
+      ifelse(group_rd$strand %in% c(1, "+"), "+", "-")
+    } else {
+      "*"
+    }
+  )
+  
+  for (clust in clusters) {
+    message(sprintf("Cluster: %s", clust))
+    df <- marker_gene_list[[clust]][[1]]
+    
+    df$true_start <- pmin(df$start, df$end)
+    df$true_end   <- pmax(df$start, df$end)
+    
+    marker_gr <- GRanges(
+      seqnames = df$seqnames,
+      ranges   = IRanges(start = df$true_start, end = df$true_end),
+      strand   = if ("strand" %in% colnames(df)) {
+        ifelse(df$strand %in% c(1, "+"), "+", "-")
+      } else {
+        "*"
+      }
+    )
+    
+    hits <- findOverlaps(
+      marker_gr,
+      group_gr,
+      type = "equal",
+      ignore.strand = !respect_strand
+    )
+    
+    matched_indices <- integer(length(marker_gr))
+    matched_indices[queryHits(hits)] <- subjectHits(hits)
+    valid_indices <- matched_indices[matched_indices > 0]
+    
+    if (length(valid_indices) == 0) {
+      warning(sprintf("No matching peaks found in groupSE for cluster %s", clust))
+      next
+    }
+    
+    mat <- assay(groupSE, assay_name)
+    subset_mat <- mat[valid_indices, , drop = FALSE]
+    norm_mat <- log2(subset_mat + 1)
+    
+    rownames(norm_mat) <- paste0(
+      seqnames(marker_gr[matched_indices > 0]), ":",
+      start(marker_gr[matched_indices > 0]), "-",
+      end(marker_gr[matched_indices > 0]), "_", clust
+    )
+    
+    all_norm_matrices[[clust]] <- norm_mat
+  }
+  
+  if (length(all_norm_matrices) == 0) {
+    stop("No clusters produced a matrix — check marker_list and groupSE.")
+  }
+  
+  combined_mat <- do.call(rbind, all_norm_matrices)
+  message(sprintf("Combined matrix: %d peaks x %d groups", 
+                  nrow(combined_mat), ncol(combined_mat)))
+  
+  # Reorder columns if requested
+  cluster_cols <- TRUE
+  if (!is.null(column_order)) {
+    if (!all(column_order %in% colnames(combined_mat))) {
+      stop("Some column_order names are not present in the matrix columns.")
+    }
+    combined_mat <- combined_mat[, column_order, drop = FALSE]
+    cluster_cols <- FALSE
+  }
+  
+  # Build annotations
+  annotation_col <- NULL
+  annotation_colors <- NULL
+  if (annotate_columns) {
+    # robust parsing of Cluster and Condition
+    split_colnames <- t(sapply(colnames(combined_mat), function(x) {
+      m <- regexec("^(.*)_(Old control|Old alcohol)$", x)
+      parts <- regmatches(x, m)[[1]]
+      if (length(parts) != 3) {
+        stop(sprintf("Column name '%s' does not match expected pattern", x))
+      }
+      c(Cluster=parts[2], Condition=parts[3])
+    }))
+    annotation_col <- as.data.frame(split_colnames, stringsAsFactors=TRUE)
+    rownames(annotation_col) <- colnames(combined_mat)
+    
+    # permissive cluster colors
+    observed_clusters <- unique(annotation_col$Cluster)
+    missing_in_colors <- setdiff(observed_clusters, names(cluster_colors))
+    if (length(missing_in_colors) > 0) {
+      warning(sprintf(
+        "Clusters in data missing from cluster_colors: %s. Assigned black.",
+        paste(missing_in_colors, collapse = ", ")
+      ))
+      fallback_colors <- setNames(rep("black", length(missing_in_colors)), missing_in_colors)
+      cluster_colors_full <- c(cluster_colors, fallback_colors)
+    } else {
+      cluster_colors_full <- cluster_colors
+    }
+    unused_colors <- setdiff(names(cluster_colors_full), observed_clusters)
+    if (length(unused_colors) > 0) {
+      message(sprintf(
+        "Note: cluster_colors contains unused entries: %s",
+        paste(unused_colors, collapse = ", ")
+      ))
+    }
+    
+    annotation_colors <- list(
+      Cluster = cluster_colors_full,
+      Condition = setNames(c("grey", "orange"), c("Old control", "Old alcohol"))
+    )
+  }
+  
+  # Heatmap
+  viridis_colors <- viridis(100)
+  value_range <- c(-2, 2)
+  breaks <- seq(value_range[1], value_range[2], length.out = 101)
+  
+  if (!is.null(pdf_file)) {
+  pdf(pdf_file, width = pdf_width, height = pdf_height)
+}
+  
+  pheatmap::pheatmap(
+    combined_mat,
+    scale = if (scale_rows) "row" else "none",
+    cluster_rows = TRUE,
+    cluster_cols = cluster_cols,
+    show_rownames = FALSE,
+    annotation_col = annotation_col,
+    annotation_colors = annotation_colors,
+    main = heatmap_title,
+    color = viridis_colors,
+    breaks = breaks
+  )
+  if (!is.null(pdf_file)) {
+  dev.off()
+}
+  invisible(combined_mat)
+}
+
+```
+### plot heatmap
+```{r}
+dagenescore <- plotMarkerHeatmap_ByCoords(
+  marker_gene_list = marker_gene_list,
+  groupSE = groupSEgenes,
+  assay_name = "GeneScoreMatrix",
+  column_order = col_order,
+  heatmap_title = "Differentially accessible genes",
+  annotate_columns = TRUE,
+  respect_strand = FALSE,
+  pdf_file = "heatmap.gene.scores.allclust.pdf",
+  pdf_width = 9,
+  pdf_height = 10
+)
+
+```
+
+## Heatmap ploting of DA gene scores LTHSC clusters
+```{r}
+col_order_hsc<-c("LT_HSC1_Old control", "LT_HSC1_Old alcohol", "LT_HSC2_Old control", "LT_HSC2_Old alcohol")
+groupSE_genes_hsc <- groupSEgenes[, col_order_hsc]
+
+hscselectedgenes <- list(
+  lthsc1 = marker_gene_list$LT_HSC1,
+  lthsc2 = marker_gene_list$LT_HSC2
+)
+
+
+dagenescore <- plotMarkerHeatmap_ByCoords(
+  marker_gene_list = hscselectedgenes,
+  groupSE = groupSE_genes_hsc,
+  assay_name = "GeneScoreMatrix",
+  column_order = col_order_hsc,
+  heatmap_title = "Differentially accessible genes",
+  annotate_columns = TRUE,
+  respect_strand = FALSE
+)
+```
+#11 Peak Calling from integrated ArchR project 
+## Save and reload as a new object
+```{r}
+hscAgingTE4<-saveArchRProject(ArchRProj = hscAgingTE3, outputDirectory = "hscAgingTE4projSaved", load = T)
+```
+cek if macs2 peak caller is already installed and accesible
+```{bash}
+macs2 --version
+```
+
+## Add coverage summaries, call peaks for the annotated clusters, and add peak sets
+```{r}
+hscAgingTE4<- addGroupCoverages(
+  ArchRProj = hscAgingTE4,
+  groupBy = "Clusters2",
+  minCells = 50, # set the minimum cell threshold to avoid calling peaks on cluster that has too few number of cells
+  force = TRUE
+)
+
+pathToMacs2 <-findMacs2()
+hscAgingTE4<- addReproduciblePeakSet(
+  ArchRProj = hscAgingTE4,
+  groupBy = "Clusters2",
+  pathToMacs2 = pathToMacs2,
+  extendSummits = 250,
+  minCells = 50,
+  force = TRUE
+)
+
+hscAgingTE4 <- addPeakMatrix(hscAgingTE4)
+```
+## Differential peak analysis and heatmap of peaks accross clusters. 
+```{r}
+markers_peak_byclust <- getMarkerFeatures(
+  ArchRProj = hscAgingTE4,
+  useMatrix = "PeakMatrix",
+  groupBy = "Clusters2",
+  testMethod = "binomial",
+  binarize = TRUE
+)
+
+markerList_peak_byclust <- getMarkers(markers_peak_byclust, cutOff = "FDR <= 0.05 & abs(Log2FC) >= 0.58")
+
+# inspect results
+lthsc1_peak_markers<-markerList_peak_byclust$LT_HSC1
+lthsc2_peak_markers<-markerList_peak_byclust$LT_HSC2
+
+write.table(lthsc1_peak_markers, row.names = FALSE, "lthsc1_peak_markers.xls", sep="\t")
+
+write.table(lthsc2_peak_markers, row.names = FALSE, "lthsc2_peak_markers.xls", sep="\t")
+
+desired_order<- c("LT_HSC1", "LT_HSC2", "ST_HSC", "MPP2", "MPP3", "MPP4", 
+  "MEP", "CLP", "MDP", "GMP" , "pDC_DC_prog", "T_cell_prog", "B_cell_prog", "Unknown"
+)
+
+# Reorder columns in the seMarker object
+markers_peak_byclust <- markers_peak_byclust[, match(desired_order, colnames(markers_peak_byclust))]
+
+heatmapPeakbyclust <- markerHeatmap(
+  seMarker = markers_peak_byclust, 
+  cutOff = "FDR <= 0.05 & Log2FC >= 0.5",
+  transpose = TRUE,
+  plotLog2FC = TRUE,
+  nLabel = 0
+)
+
+draw(heatmapPeakbyclust, heatmap_legend_side = "bot", annotation_legend_side = "bot")
+
+plotPDF(heatmapPeakbyclust, name = "Top10_heatmap_Peaks_by_cluster", width = 12, height = 7, ArchRProj = hscAgingTE4, addDOC = FALSE)
+## Plotting ComplexHeatmap!
+```
+## Motif enrichment analysis by clusters
+Add motif annotation. We used cisbp motifs as a default in ArchR
+```{r}
+hscAgingTE4 <- addMotifAnnotations(ArchRProj = hscAgingTE4, motifSet = "cisbp", name = "Motif")
+```
+Now, we are going to calculate motif enrichment from the marker peaks and plot them in heatmap for each clusters
+```{r}
+enrichMotifs <- peakAnnoEnrichment(
+    seMarker = markers_peak_byclust,
+    ArchRProj = hscAgingTE4,
+    peakAnnotation = "Motif",
+    cutOff = "FDR <= 0.1 & Log2FC >= 0.5"
+  )
+
+
+heatmapEM <- plotEnrichHeatmap(enrichMotifs, n = 5, transpose = TRUE, clusterCols = TRUE)
+ComplexHeatmap::draw(heatmapEM, heatmap_legend_side = "bot", annotation_legend_side = "bot")
+plotPDF(heatmapEM, name = "Motifs-Enriched-Marker-Heatmap-2025-08-11", width = 9, height = 6, ArchRProj = hscAgingTE4, addDOC = FALSE)
+```
+## Get top 5 motif markers for each cluster
+```{r}
+library(tibble)
+library(dplyr)
+library(tidyr)
+
+# Extract mlog10Padj matrix
+mlog10Padj_mat <- assay(enrichMotifs, "mlog10Padj")
+
+# Convert to long format
+df_long <- as.data.frame(mlog10Padj_mat) %>%
+  mutate(Motif = rownames(mlog10Padj_mat)) %>%
+  pivot_longer(
+    cols = -Motif,
+    names_to = "Cluster",
+    values_to = "mlog10Padj"
+  )
+
+# Rank motifs purely by mlog10Padj and get top 5 per cluster
+library(tibble)  # load this once
+
+top_motifs_list <- df_long %>%
+  group_by(Cluster) %>%
+  arrange(desc(mlog10Padj)) %>%
+  slice_head(n = 5) %>%
+  summarise(Motifs = list(Motif), .groups = "drop") %>%
+  deframe()
+
+# Check results
+top_motifs_list
+
+all_top_motifs <- unique(unlist(top_motifs_list))
+```
+
+## TF Footprinting
+```{r}
+motifPositions <- getPositions(hscAgingTE4)
+motifPositions
+
+#motifs <- c("Gata1", "Gata2","Cebpa", "Ebf1", "Irf4", "Tbx21", "Pax5", "Mafb", "Maf", "Sfpi1")
+markerMotifs <- unlist(lapply(all_top_motifs, function(x) grep(x, names(motifPositions), value = TRUE)))
+markerMotifs <- markerMotifs[markerMotifs %ni% "SREBF1_22"]
+markerMotifs
+
+
+# just to check if coverage is there
+if(is.null(hscAgingTE4@projectMetadata$GroupCoverages$Clusters2)){
+  hscAgingTE4 <- addGroupCoverages(ArchRProj = hscAgingTE4, groupBy = "Clusters2")
+}
+
+seFoot <- getFootprints(
+  ArchRProj = hscAgingTE4, 
+  positions = motifPositions[markerMotifs], 
+  groupBy = "Clusters2"
+)
+
+plotFootprints(
+  seFoot = seFoot,
+  ArchRProj = hscAgingTE4, 
+  normMethod = "Subtract",
+  plotName = "Footprints-Subtract-Bias",
+  addDOC = FALSE,
+  smoothWindow = 5
+)
+```
+
+
+## ChromVAR deviation
+```{r}
+if("Motif" %ni% names(hscAgingTE4@peakAnnotation)){
+    hscAgingTE4 <- addMotifAnnotations(ArchRProj = hscAgingTE4, motifSet = "cisbp", name = "Motif")
+}
+
+hscAgingTE4 <- addBgdPeaks(hscAgingTE4)
+## Identifying Background Peaks!
+
+hscAgingTE4 <- addDeviationsMatrix(
+  ArchRProj = hscAgingTE4, 
+  peakAnnotation = "Motif",
+  force = TRUE
+)
+```
+## Plot Var Defiation
+```{r}
+
+plotVarDev <- getVarDeviations(hscAgingTE4, name = "MotifMatrix", plot = TRUE)
+
+plotVarDev
+plotPDF(plotVarDev, name = "Variable-Motif-Deviation-Scores.byclusters", width = 5, height = 5, ArchRProj = hscAgingTE4, addDOC = FALSE)
+## Plotting Ggplot!
+```
+## Plot Motifs in UMAP
+```{r}
+
+markerMotifs <- getFeatures(hscAgingTE4, select = paste(all_top_motifs, collapse = "|"), useMatrix = "MotifMatrix")
+markerMotifs
+
+markerMotifs <- grep("z:", markerMotifs, value = TRUE)
+markerMotifs <- markerMotifs[markerMotifs %ni% "z:SREBF1_22"]
+markerMotifs
+
+p <- plotEmbedding(
+    ArchRProj = hscAgingTE4, 
+    colorBy = "MotifMatrix", 
+    name = sort(markerMotifs), 
+    embedding = "UMAP",
+    imputeWeights = getImputeWeights(hscAgingTE4)
+)
+
+p2 <- lapply(p, function(x){
+    x + guides(color = "none", fill = "none") + 
+    theme_ArchR(baseSize = 6.5) +
+    theme(plot.margin = unit(c(0, 0, 0, 0), "cm")) +
+    theme(
+        axis.text.x=element_blank(), 
+        axis.ticks.x=element_blank(), 
+        axis.text.y=element_blank(), 
+        axis.ticks.y=element_blank()
+    )
+})
+do.call(cowplot::plot_grid, c(list(ncol = 4),p2))
+
+plotPDF(p2, name = "Plot-UMAP-motifs_markers", width = 5, height = 5, ArchRProj = hscAgingTE4, addDOC = FALSE)
+```
+
+
+## Mean chromVAR differences between alcohol vs control
+```{r}
+library(dplyr)
+library(tidyr)
+library(tibble)
+library(ComplexHeatmap)
+library(circlize)
+# get cisbp motifs from mus musculus from https://cisbp.ccbr.utoronto.ca/TFnewreport.php?searchTF=T014641_3.00
+
+cisbpmotifs<-as.data.frame(read.csv("cisbp_mouse_motifs.csv"))
+
+# extract motifs information from the project
+motif_gene_map <- hscAgingTE4@peakAnnotation$Motif$motifSummary %>%
+  as.data.frame() %>%
+  dplyr::select(name, ID)
+
+head(motif_gene_map)
+
+#Extract the pure GeneID from the ID column
+motif_gene_map <- motif_gene_map %>%
+  mutate(GeneID = sub("_.*", "", ID))
+head(motif_gene_map)
+
+# Get the rowname and put as a new column. this rownames is actually the motif ID that ArchR use, which will be needed for matching later
+library(tibble)
+motif_gene_map <- motif_gene_map %>%
+  rownames_to_column(var = "motifArchID")
+
+#Join with CIS-BP metadata to get the Family
+motif_family_map <- motif_gene_map %>%
+  dplyr::left_join(cisbpmotifs %>% dplyr::select(GeneID, Family),
+            by = "GeneID")
+head(motif_family_map)
+
+# Map this onto your mean_by_group table
+mean_by_group_family <- mean_by_group %>%
+  dplyr::left_join(motif_family_map %>% dplyr::select(motifArchID, Family),
+            by = c("motif" = "motifArchID"))
+
+#-----------------------------
+# 5. Pivot to have Treatment and Control columns
+#-----------------------------
+wide <- mean_by_group_family  %>%
+    pivot_wider(names_from = Condition, values_from = mean_Z)
+
+#-----------------------------
+# 6. Compute differences (Treatment − Control)
+#-----------------------------
+wide <- wide %>%
+    mutate(diff = `Old alcohol` - `Old control`)   # adjust names if your Condition labels differ
+
+#-----------------------------
+# 7. Create matrix for heatmap
+#-----------------------------
+diff_mat <- wide %>%
+    select(motif, Clusters2, diff) %>%
+    pivot_wider(names_from = Clusters2, values_from = diff) %>%
+    column_to_rownames("motif") %>%
+    as.matrix()
+
+#-----------------------------
+# 8. Order clusters biologically (HSCs first)
+#-----------------------------
+cluster_order <- desired_clusters
+
+
+# Keep only clusters present in your data
+cluster_order <- cluster_order[cluster_order %in% colnames(diff_mat)]
+diff_mat <- diff_mat[, cluster_order]
+
+#-----------------------------
+# 9. Optional: select top motifs by variability
+#-----------------------------
+top_motifs <- order(rowMeans(abs(diff_mat), na.rm = TRUE), decreasing = TRUE)[1:50]
+diff_mat <- diff_mat[top_motifs, ]
+
+library(dplyr)
+library(tibble)
+library(ComplexHeatmap)
+library(circlize)
+
+# Extract motif families in the same order as diff_mat rows
+row_anno_df <- wide %>%
+  select(motif, Family) %>%
+  distinct() %>%
+  filter(motif %in% rownames(diff_mat)) %>%
+  column_to_rownames("motif")
+
+# Order motifs by Family
+motif_order <- row_anno_df %>%
+  arrange(Family) %>%
+  rownames()
+
+diff_mat_ordered <- diff_mat[motif_order, ]
+
+# Reorder annotation accordingly
+# Keep it as a data frame
+row_anno_df <- wide %>%
+  select(motif, Family) %>%
+  distinct() %>%
+  filter(motif %in% rownames(diff_mat))
+
+# Order motifs by Family
+row_anno_df <- row_anno_df %>% arrange(Family)
+motif_order <- row_anno_df$motif
+
+# Reorder diff_mat
+diff_mat_ordered <- diff_mat[motif_order, ]
+
+# Now we can create a named vector for annotation
+family_vector <- setNames(row_anno_df$Family, row_anno_df$motif)
+
+# Unique families
+families <- unique(family_vector)
+
+# Assign colors
+family_colors <- setNames(rainbow(length(families)), families)
+
+# Keep only non-NA families
+families_nonNA <- na.omit(unique(row_anno_df$Family))
+family_colors <- setNames(rainbow(length(families_nonNA)), families_nonNA)
+
+
+row_ha <- rowAnnotation(
+  Family = family_vector,
+  col = list(Family = family_colors),
+  show_legend = TRUE,
+  annotation_legend_param = list(title = "TF Family")
+)
+
+motifChromVARdiFFheatmap<-Heatmap(
+  diff_mat_ordered,
+  name = "ΔZ-score",
+  col = colorRamp2(c(-0.5, 0, 1), c("blue", "white", "red")),
+  cluster_rows = TRUE,
+  cluster_columns = FALSE,
+  show_row_names = TRUE,
+  show_column_names = TRUE,
+  row_names_gp = gpar(fontsize = 6),  # smaller font
+  column_names_gp = gpar(fontsize = 10),
+  row_split = family_vector,           # optional: splits by family
+  right_annotation = row_ha
+)
+pdf("Means_difference_of_ChromVAR_TF_deviation_between_clusters_comparing_OA_vs_OC.pdf", width = 7, height = 16)
+draw(motifChromVARdiFFheatmap)
+dev.off()  
+
+```
+
+## Mean chromVAR differences between alcohol vs control (without TF family)
+```{r}
+library(ArchR)
+library(dplyr)
+library(tidyr)
+library(pheatmap)
+library(tibble)
+
+#-----------------------------
+# 1. Extract motif Z-scores from ArchR
+#-----------------------------
+motif_mat <- getMatrixFromProject(
+    ArchRProj = hscAgingTE4, 
+    useMatrix = "MotifMatrix"
+)
+
+# Convert sparse matrix to dense
+scores <- as.matrix(assay(motif_mat, "z"))  # deviation Z-scores
+
+#-----------------------------
+# 2. Get cell metadata and coerce to data.frame
+#-----------------------------
+meta <- as.data.frame(getCellColData(
+    ArchRProj = hscAgingTE4, 
+    select = c("Clusters2", "Condition")
+))
+
+#-----------------------------
+# 3. Convert scores to long format and join metadata
+#-----------------------------
+df_long <- as.data.frame(scores) %>%
+    rownames_to_column("motif") %>%
+    pivot_longer(-motif, names_to = "cell_id", values_to = "Z") %>%
+    left_join(
+        meta %>% rownames_to_column("cell_id"),
+        by = "cell_id"
+    )
+
+#-----------------------------
+# 4. Compute mean Z-score per motif, cluster, and condition
+#-----------------------------
+mean_by_group <- df_long %>%
+    group_by(motif, Clusters2, Condition) %>%
+    summarise(mean_Z = mean(Z, na.rm = TRUE), .groups = "drop")
+
+#-----------------------------
+# 5. Pivot to have Treatment and Control columns
+#-----------------------------
+wide <- mean_by_group %>%
+    pivot_wider(names_from = Condition, values_from = mean_Z)
+
+#-----------------------------
+# 6. Compute differences (Treatment − Control)
+#-----------------------------
+wide <- wide %>%
+    mutate(diff = `Old alcohol` - `Old control`)   # adjust names if your Condition labels differ
+
+#-----------------------------
+# 7. Create matrix for heatmap
+#-----------------------------
+diff_mat <- wide %>%
+    select(motif, Clusters2, diff) %>%
+    pivot_wider(names_from = Clusters2, values_from = diff) %>%
+    column_to_rownames("motif") %>%
+    as.matrix()
+
+#-----------------------------
+# 8. Order clusters biologically (HSCs first)
+#-----------------------------
+cluster_order <- desired_clusters
+
+
+# Keep only clusters present in your data
+cluster_order <- cluster_order[cluster_order %in% colnames(diff_mat)]
+diff_mat <- diff_mat[, cluster_order]
+
+#-----------------------------
+# 9. Optional: select top motifs by variability
+#-----------------------------
+top_motifs <- order(rowMeans(abs(diff_mat), na.rm = TRUE), decreasing = TRUE)[1:50]
+diff_mat <- diff_mat[top_motifs, ]
+
+#-----------------------------
+# 10. Plot heatmap (diverging color scale)
+#-----------------------------
+pheatmap(
+    diff_mat,
+    color = colorRampPalette(c("blue", "white", "red"))(101),
+    cluster_cols = FALSE,        # keep biological column order
+    cluster_rows = TRUE,         # or FALSE to fix motif order
+    scale = "none",
+    main = "Alcohol-Control chromVAR deviation Z-score differences",
+    fontsize_col = 10,
+    fontsize_row = 8,
+    breaks = seq(-2, 2, length.out = 101)  # optional: lock color scale to ±2
+)
+
+```
+
+## Mean chromVAR differences between alcohol vs control only HSC
+```{r}
+library(dplyr)
+library(tidyr)
+library(tibble)
+library(ComplexHeatmap)
+library(circlize)
+
+#-------------------------------------------
+# 1. Load CIS-BP metadata
+#-------------------------------------------
+cisbpmotifs <- as.data.frame(read.csv("cisbp_mouse_motifs.csv"))
+
+#-------------------------------------------
+# 2. Extract motif info from ArchR project
+#-------------------------------------------
+motif_gene_map <- hscAgingTE4@peakAnnotation$Motif$motifSummary %>%
+  as.data.frame() %>%
+  dplyr::select(name, ID) %>%
+  mutate(GeneID = sub("_.*", "", ID)) %>%
+  rownames_to_column(var = "motifArchID")
+
+# Join with CIS-BP family info
+motif_family_map <- motif_gene_map %>%
+  left_join(cisbpmotifs %>% select(GeneID, Family), by = "GeneID")
+
+#-------------------------------------------
+# 3. Add family annotation to mean_by_group
+#-------------------------------------------
+mean_by_group_family <- mean_by_group %>%
+  left_join(motif_family_map %>% select(motifArchID, Family),
+            by = c("motif" = "motifArchID"))
+
+#-------------------------------------------
+# 4. Pivot to wide format (Treatment vs Control)
+#-------------------------------------------
+wide <- mean_by_group_family %>%
+  pivot_wider(names_from = Condition, values_from = mean_Z) %>%
+  mutate(diff = `Old alcohol` - `Old control`)
+
+#-------------------------------------------
+# 5. Create matrix for heatmap
+#-------------------------------------------
+diff_mat <- wide %>%
+  select(motif, Clusters2, diff) %>%
+  pivot_wider(names_from = Clusters2, values_from = diff) %>%
+  column_to_rownames("motif") %>%
+  as.matrix()
+
+#-------------------------------------------
+# 6. Choose which clusters to plot (DROP others)
+#-------------------------------------------
+clusters_to_plot <- c("LT_HSC1", "LT_HSC2")  # <-- edit this
+clusters_to_plot <- clusters_to_plot[clusters_to_plot %in% colnames(diff_mat)]
+diff_mat <- diff_mat[, clusters_to_plot, drop = FALSE]
+
+#-------------------------------------------
+# 7. Select top motifs by variability
+#-------------------------------------------
+top_motifs <- order(rowMeans(abs(diff_mat), na.rm = TRUE), decreasing = TRUE)[1:50]
+diff_mat <- diff_mat[top_motifs, ]
+
+#-------------------------------------------
+# 8. Order motifs by Family
+#-------------------------------------------
+row_anno_df <- wide %>%
+  select(motif, Family) %>%
+  distinct() %>%
+  filter(motif %in% rownames(diff_mat)) %>%
+  arrange(Family)
+
+motif_order <- row_anno_df$motif
+diff_mat_ordered <- diff_mat[motif_order, ]
+
+# Family annotation
+family_vector <- setNames(row_anno_df$Family, row_anno_df$motif)
+families_nonNA <- na.omit(unique(row_anno_df$Family))
+family_colors <- setNames(rainbow(length(families_nonNA)), families_nonNA)
+
+row_ha <- rowAnnotation(
+  Family = family_vector,
+  col = list(Family = family_colors),
+  show_legend = TRUE,
+  annotation_legend_param = list(title = "TF Family")
+)
+
+#-------------------------------------------
+# 9. Plot heatmap
+#-------------------------------------------
+motifChromVARdiFFheatmap <- Heatmap(
+  diff_mat_ordered,
+  name = "ΔZ-score",
+  col = colorRamp2(c(-0.5, 0, 1), c("blue", "white", "red")),
+  cluster_rows = TRUE,
+  cluster_columns = FALSE,
+  show_row_names = TRUE,
+  show_column_names = TRUE,
+  row_names_gp = gpar(fontsize = 6),
+  column_names_gp = gpar(fontsize = 10),
+  row_split = family_vector[rownames(diff_mat_ordered)],
+  right_annotation = row_ha
+)
+
+pdf("Means_difference_subset_clusters.pdf", width = 7, height = 16)
+draw(motifChromVARdiFFheatmap)
+dev.off()
+
+```
+
+
+## TSS enrichment
+```{r}
+seTSS <- getFootprints(
+  ArchRProj = hscAgingTE4, 
+  positions = GRangesList(TSS = getTSS(hscAgingTE4)), 
+  groupBy = "Clusters2",
+  flank = 2000
+)
+
+plotFootprints(
+  seFoot = seTSS,
+  ArchRProj = hscAgingTE4, 
+  normMethod = "None",
+  plotName = "TSS-No-Normalization",
+  addDOC = FALSE,
+  flank = 2000,
+  flankNorm = 100
+)
+```
+########################
+#12 Analysis on LTHSC1
+## Add group coverage for the ClusterCondition2
+```{r}
+hscAgingTE4<- addGroupCoverages(
+  ArchRProj = hscAgingTE4,
+  groupBy = "ClusterCondition2",
+  minCells = 50, # set the minimum cell threshold to avoid calling peaks on cluster that has too few number of cells
+  force = TRUE
+)
+
+```
+## Peak calling based on ClusterCondition2
+```{r}
+pathToMacs2 <-findMacs2()
+hscAgingTE4<- addReproduciblePeakSet(
+  ArchRProj = hscAgingTE4,
+  groupBy = "ClusterCondition2",
+  pathToMacs2 = pathToMacs2,
+  extendSummits = 250,
+  minCells = 50,
+  force = TRUE
+)
+
+hscAgingTE4 <- addPeakMatrix(hscAgingTE4)
+```
+
+
+## Differential peak analysis of OA vs OC LT-HSC1
+```{r}
+# calculate OA vs OC LT-HSC1
+markerTesthsc1_OA <- getMarkerFeatures(
+  ArchRProj = hscAgingTE4, 
+  useMatrix = "PeakMatrix",
+  groupBy = "ClusterCondition2",
+  testMethod = "binomial",
+  bias = c("TSSEnrichment", "log10(nFrags)"),
+  useGroups = "LT_HSC1_Old alcohol",
+  bgdGroups = "LT_HSC1_Old control",
+  binarize = TRUE
+)
+# plot differential peaks OA vs OC
+pmahsc1_OAvsOC <- plotMarkers(seMarker = markerTesthsc1_OA, name = "LT_HSC1_Old alcohol", cutOff = "FDR <= 0.05 & abs(Log2FC) >= 0.58", plotAs = "MA")
+pmahsc1_OAvsOC
+
+# get the DA peaks for OA vs OC threshold FDR <= 0.05 Log2FC >= 0.58
+markerListOA <- getMarkers(markerTesthsc1_OA, cutOff = "FDR <= 0.05 & Log2FC >= 0.58", returnGR = TRUE)
+markerListOA
+
+################
+# calculate OC vs OA LTHSC1
+markerTesthsc1_OC <- getMarkerFeatures(
+  ArchRProj = hscAgingTE4, 
+  useMatrix = "PeakMatrix",
+  groupBy = "ClusterCondition2",
+  testMethod = "binomial",
+  bias = c("TSSEnrichment", "log10(nFrags)"),
+  useGroups = "LT_HSC1_Old control",
+  bgdGroups = "LT_HSC1_Old alcohol",
+  binarize = TRUE
+)
+
+# plot differential peaks OC vs OA
+pmahsc1_OCvsOA <- plotMarkers(seMarker = markerTesthsc1_OC, name = "LT_HSC1_Old control", cutOff =  "FDR <= 0.05 & abs(Log2FC) >= 0.58", plotAs = "MA")
+
+# get the DA peaks for OC vs OA threshold FDR <= 0.05 Log2FC >= 0.58
+markerListOC <- getMarkers(markerTesthsc1_OC, cutOff = "FDR <= 0.05 & Log2FC >= 0.58", returnGR = TRUE)
+markerListOA$`LT_HSC1_Old alcohol`
+markerListOC$`LT_HSC1_Old control`
+
+plotPDF(pmahsc1_OAvsOC, name = "MAplot_OA_vs_OC_LT_HSC1.pdf", width = 5, height = 5, ArchRProj = hscAgingTE4, addDOC = FALSE)
+
+```
+## Get repeat masker annotations
+this is to prepare the analysis of TE insertion that overlaps with differentially accessible atac-seq peaks
+```{r}
+rmsk <- read.table("rmsk_mm10.txt.gz", header = FALSE, sep = "\t", stringsAsFactors = FALSE)
+colnames(rmsk)[c(6,7,8,11,10,12,13)] <- c("chrom", "start", "end", "repName", "strand", "repClass", "repFamily")
+
+
+# Find the conserved TE family and class
+# Optional: remove unclassified or unknown entries
+rmsk_clean <- rmsk[!rmsk$repClass %in% c("Low_complexity", "Unknown", "DNA?", "RC?", "SINE?", "LINE?", "LTR?", "snRNA", "Other", "srpRNA", "tRNA", "RNA", "scRNA",
+                                         "RC", "rRNA", "Simple_repeat"), ]
+
+# Create GRanges object
+library(GenomicRanges)
+te_gr_clean<- GRanges(
+  seqnames = rmsk_clean$chrom,
+  ranges = IRanges(start = rmsk_clean$start + 1, end = rmsk_clean$end),
+  strand = rmsk_clean$strand,
+  name = rmsk_clean$repClass,
+  family = rmsk_clean$repFamily,
+  species = rmsk_clean$repName
+)
+```
+
+## Visualize genomic distribution of TE insertion overlaping with lthsc1's atac peaks
+this is to answer, what is the genomic distribution of peaks overlaping with transposable element classes (LINE, SINE, LTR, DNA, Satellite)in terms of genomic locations such as promoters, introns, exons, distal intergenic.
+```{r}
+# get significant atac-seq peaks from each condition
+lthsc1_alcohol_peaks<- markerListOA$`LT_HSC1_Old alcohol`
+lthsc1_control_peaks<- markerListOC$`LT_HSC1_Old control`
+# get repeatmasker annotation as GRanges
+#library(rtracklayer)
+#rmsk <- import("te.bed")  # adjust filename
+
+# convert the peaks dataframe into GRanges
+library(GenomicRanges)
+
+#lthsc1_alcohol_peaks_gr <- GRanges(
+ # seqnames = lthsc1_alcohol_peaks$seqnames,
+  #ranges = IRanges(
+   # start = lthsc1_alcohol_peaks$start,
+    #end = lthsc1_alcohol_peaks$end
+  #)
+#)
+
+#lthsc1_control_peaks_gr <- GRanges(
+ # seqnames = lthsc1_control_peaks$seqnames,
+  #ranges = IRanges(
+   # start = lthsc1_control_peaks$start,
+    #end = lthsc1_control_peaks$end
+  #)
+#)
+
+lthsc1_alcohol_peaks_gr <- lthsc1_alcohol_peaks
+lthsc1_control_peaks_gr <- lthsc1_control_peaks
+
+# find overlap atac peaks and TEs
+library(GenomicRanges)
+#lthsc1_ov_alcohol  <- findOverlaps(lthsc1_alcohol_peaks_gr, rmsk)
+#lthsc1_ov_control <- findOverlaps(lthsc1_control_peaks_gr, rmsk)
+lthsc1_ov_alcohol <- findOverlaps(lthsc1_alcohol_peaks_gr, te_gr_clean) # overlap peaks and TE in alcohol
+lthsc1_ov_control <- findOverlaps(lthsc1_control_peaks_gr, te_gr_clean) # overlap peaks and TE in control
+
+# Get the overlapping TEs:
+#lthsc1_tes_alcohol <- rmsk[subjectHits(lthsc1_ov_alcohol)]
+#lthsc1_tes_control <- rmsk[subjectHits(lthsc1_ov_control)]
+lthsc1_tes_alcohol <- te_gr_clean[subjectHits(lthsc1_ov_alcohol)]
+lthsc1_tes_control <- te_gr_clean[subjectHits(lthsc1_ov_control)]
+
+# Annotate TE with genomic regions
+library(ChIPseeker)
+library(TxDb.Mmusculus.UCSC.mm10.knownGene)
+
+txdb <- TxDb.Mmusculus.UCSC.mm10.knownGene
+
+lthsc1_anno_alcohol <- annotatePeak(lthsc1_tes_alcohol, TxDb = txdb, tssRegion = c(-2000, 200))
+lthsc1_anno_control <- annotatePeak(lthsc1_tes_control, TxDb = txdb, tssRegion = c(-2000, 200))
+
+# feature mapping function
+#map_feature <- function(annotation_vec) {
+ # feature <- ifelse(grepl("^Promoter", annotation_vec), annotation_vec,
+  #           ifelse(grepl("^5' UTR", annotation_vec), "5' UTR",
+   #          ifelse(grepl("^3' UTR", annotation_vec), "3' UTR",
+    #         ifelse(grepl("^1st Exon", annotation_vec), "1st Exon",
+     #        ifelse(grepl("^Exon", annotation_vec), "Other Exon",
+      #       ifelse(grepl("^1st Intron", annotation_vec), "1st Intron",
+       #      ifelse(grepl("^Intron", annotation_vec), "Other Intron",
+        #     ifelse(grepl("^Downstream", annotation_vec), "Downstream (<=300)",
+         #    ifelse(grepl("^Distal Intergenic", annotation_vec), "Distal Intergenic", #"Unknown")))))))))
+ # return(feature)
+#}
+
+map_feature <- function(annotation_vec) {
+  case_when(
+    grepl("^Promoter", annotation_vec) ~ annotation_vec,
+    grepl("^5' UTR", annotation_vec) ~ "5' UTR",
+    grepl("^3' UTR", annotation_vec) ~ "3' UTR",
+    grepl("exon 1 of", annotation_vec) ~ "1st Exon",
+    grepl("^Exon", annotation_vec) ~ "Other Exon",
+    grepl("intron 1 of", annotation_vec) ~ "1st Intron",
+    grepl("^Intron", annotation_vec) ~ "Other Intron",
+    grepl("^Downstream", annotation_vec) ~ "Downstream (<=300)",
+    grepl("^Distal Intergenic", annotation_vec) ~ "Distal Intergenic",
+    TRUE ~ "Unknown"
+  )
+}
+#_______________
+# prepare alcohol and control data frames
+library(dplyr)
+lthsc1_df_alcohol <- as.data.frame(lthsc1_anno_alcohol) %>%
+  mutate(condition = "Old alcohol",
+         feature = map_feature(annotation))
+
+lthsc1_df_control <- as.data.frame(lthsc1_anno_control) %>%
+  mutate(condition = "Old control",
+         feature = map_feature(annotation))
+
+lthsc1_table_alcohol <- table(lthsc1_df_alcohol$feature, lthsc1_df_alcohol$name)
+lthsc1_table_control <- table(lthsc1_df_control$feature, lthsc1_df_control$name)
+
+library(dplyr)
+lthsc1_df_alcohol %>%
+  group_by(name, feature) %>%
+  summarize(count = n()) %>%
+  mutate(condition = "Old alcohol") -> lthsc1_summary_alcohol
+
+lthsc1_df_control %>%
+  group_by(name, feature) %>%
+  summarize(count = n()) %>%
+  mutate(condition = "Old control") -> lthsc1_summary_control
+
+lthsc1_summary_df <- bind_rows(lthsc1_summary_control, lthsc1_summary_alcohol)
+# calculate proportion
+lthsc1_summary_df <- lthsc1_summary_df %>%
+  group_by(condition, name) %>%
+  mutate(prop = count / sum(count))
+
+feature_order <- c("Promoter (<=1kb)", "Promoter (1-2kb)", "5' UTR", "1st Exon", 
+                   "Other Exon", "1st Intron", "Other Intron", "3' UTR", 
+                   "Downstream (<=300)", "Distal Intergenic")
+
+name_order <- c("LINE", "SINE", "LTR", "DNA", "Satellite")
+condition_order <- c("Old control", "Old alcohol")
+
+lthsc1_summary_df$feature <- factor(lthsc1_summary_df$feature, levels = feature_order)
+lthsc1_summary_df$name <- factor(lthsc1_summary_df$name, levels = name_order)
+lthsc1_summary_df$condition <- factor(lthsc1_summary_df$condition, levels = c("Old control", "Old alcohol")
+)
+#__________________
+# plot into stacked barplot
+library(ggplot2)
+genomic_feature_colors <- c(
+  "Promoter (<=1kb)"      = "#E41A1C",   # red
+  "Promoter (1-2kb)"      = "#FF7F00",   # orange
+  "5' UTR"                = "#984EA3",   # purple
+  "3' UTR"                = "#F781BF",   # pink
+  "1st Exon"              = "#4DAF4A",   # green
+  "Other Exon"            = "#A65628",   # brown
+  "1st Intron"            = "#377EB8",   # blue
+  "Other Intron"          = "#999999",   # grey
+  "Downstream (<=300)"    = "#FFFF33",   # yellow
+  "Distal Intergenic"     = "#CCCCCC"    # light grey
+)
+
+lthsc1_te_genomic_distribution<-ggplot(lthsc1_summary_df, aes(x = condition, y = prop, fill = feature)) +
+  geom_bar(stat = "identity") +
+  facet_wrap(~name) +
+  theme_bw() + 
+  scale_fill_manual(values = genomic_feature_colors) +
+  labs(x = "TE Class", y = "Proportion of overlapping peaks", fill = "Genomic Context",
+       title = "Genomic localization of TE overlapping with LT-HSC1 peaks")
+lthsc1_te_genomic_distribution
+
+ggsave("LT_HSC1_TE_Peaks_overlap.distribution.pdf", print(lthsc1_te_genomic_distribution), device=cairo_pdf,width = 8, height = 5, units = c("in"))
+
+```
+
+
+## Calculate percentage of each TE class within all significant peaks of lthsc1
+next, i want to answer, how many percentages of each TE class falls within total significant differentially peaks?. 
+
+```{r}
+library(dplyr)
+# get overlap between te_peaks genomic regions with significant peaks genomic regions
+lthsc1_alcohol_peaks_gr_modified<-lthsc1_alcohol_peaks_gr
+hits_lthsc1_alcohol<- findOverlaps(lthsc1_alcohol_peaks_gr_modified, lthsc1_tes_alcohol, ignore.strand = FALSE) # or FALSE if strand matters
+
+lthsc1_control_peaks_gr_modified<-lthsc1_control_peaks_gr
+hits_lthsc1_control <- findOverlaps(lthsc1_control_peaks_gr_modified, lthsc1_tes_control, ignore.strand = TRUE) # or FALSE if strand matters
+
+
+### after getting the overlapping hits, transfer the information to all significant peaks GRanges
+# old alcohol
+lthsc1_alcohol_peaks_gr_modified$name <- NA
+lthsc1_alcohol_peaks_gr_modified$name[queryHits(hits_lthsc1_alcohol)] <- mcols(lthsc1_tes_alcohol)$name[subjectHits(hits_lthsc1_alcohol)]
+lthsc1_alcohol_peaks_gr_modified
+
+# old control
+lthsc1_control_peaks_gr_modified$name <- NA
+lthsc1_control_peaks_gr_modified$name[queryHits(hits_lthsc1_control)] <- mcols(lthsc1_tes_control)$name[subjectHits(hits_lthsc1_control)]
+lthsc1_control_peaks_gr_modified
+
+### add genomic annotations in this
+# Annotate TE with genomic regions
+library(ChIPseeker)
+library(TxDb.Mmusculus.UCSC.mm10.knownGene)
+txdb <- TxDb.Mmusculus.UCSC.mm10.knownGene
+
+lthsc1_alcohol_all_sigpeaks_anno <- annotatePeak(lthsc1_alcohol_peaks_gr_modified, TxDb = txdb, tssRegion = c(-2000, 200))
+lthsc1_alcohol_all_sigpeaks_anno
+lthsc1_control_all_sigpeaks_anno <- annotatePeak(lthsc1_control_peaks_gr_modified, TxDb = txdb, tssRegion = c(-2000, 200))
+lthsc1_control_all_sigpeaks_anno
+
+# function to help annotation process
+map_feature <- function(annotation_vec) {
+  case_when(
+    grepl("^Promoter", annotation_vec) ~ annotation_vec,
+    grepl("^5' UTR", annotation_vec) ~ "5' UTR",
+    grepl("^3' UTR", annotation_vec) ~ "3' UTR",
+    grepl("exon 1 of", annotation_vec) ~ "1st Exon",
+    grepl("^Exon", annotation_vec) ~ "Other Exon",
+    grepl("intron 1 of", annotation_vec) ~ "1st Intron",
+    grepl("^Intron", annotation_vec) ~ "Other Intron",
+    grepl("^Downstream", annotation_vec) ~ "Downstream (<=300)",
+    grepl("^Distal Intergenic", annotation_vec) ~ "Distal Intergenic",
+    TRUE ~ "Unknown"
+  )
+}
+
+lthsc1_alcohol_all_peaks_Df <- as.data.frame(lthsc1_alcohol_all_sigpeaks_anno) %>%
+  mutate(condition = "Old alcohol",
+         feature = map_feature(annotation))
+lthsc1_alcohol_all_peaks_Df  <- lthsc1_alcohol_all_peaks_Df  %>%
+  mutate(name = ifelse(is.na(name), "nonTE", name)) # replace NA as nonTE
+
+lthsc1_control_all_peaks_Df <- as.data.frame(lthsc1_control_all_sigpeaks_anno) %>%
+  mutate(condition = "Old control",
+         feature = map_feature(annotation))
+lthsc1_control_all_peaks_Df  <- lthsc1_control_all_peaks_Df  %>%
+  mutate(name = ifelse(is.na(name), "nonTE", name)) # replace NA as nonTE
+
+
+library(dplyr)
+lthsc1_alcohol_all_peaks_Df %>%
+  group_by(condition, name) %>%
+  summarize(count = n()) %>%
+  mutate(condition = "Old alcohol") -> lthsc1_all_sigpeaks_summary_alcohol
+
+lthsc1_control_all_peaks_Df %>%
+  group_by(condition, name) %>%
+  summarize(count = n()) %>%
+  mutate(condition = "Old control") -> lthsc1_all_sigpeaks_summary_control
+
+lthsc1_all_sig_peaks_summary_df <- bind_rows(lthsc1_all_sigpeaks_summary_control, lthsc1_all_sigpeaks_summary_alcohol)
+
+# calculate proportion by condition and TE classes
+lthsc1_all_sig_peaks_summary_df <- lthsc1_all_sig_peaks_summary_df %>%
+  group_by(condition) %>%
+  mutate(prop = count / sum(count))
+
+feature_colors <- c(
+  "LINE"      = "#E41A1C",   # red
+  "SINE"      = "#4DAF4A",   # green
+  "LTR"       = "#377EB8",   # blue
+  "DNA"       = "#A65628",   # grey
+  "Satellite" = "#FFFF33",  # yellow
+  "nonTE"     = "#999999" # dark grey
+)
+
+
+# relevel the order
+lthsc1_all_sig_peaks_summary_df$name <- factor(lthsc1_all_sig_peaks_summary_df$name, levels = c("LINE", "SINE", "LTR", "DNA", "Satellite", "nonTE"))
+
+lthsc1_all_sig_peaks_summary_df$condition <- factor(lthsc1_all_sig_peaks_summary_df$condition, levels = c("Old control", "Old alcohol"))
+
+lthsc1_all.sig.peaks.plot<-ggplot(lthsc1_all_sig_peaks_summary_df, aes(x = condition, y = prop, fill = name)) +
+  geom_bar(stat = "identity") +
+  theme_bw() + 
+  scale_fill_manual(values = feature_colors) +
+  labs(x = "Condition", y = "Proportion of all atac peaks", fill = "TE classes",
+       title = "Distribution of all significant peaks 
+       based on TE classes in LT-HSC1")
+lthsc1_all.sig.peaks.plot
+
+ggsave("LT_HSC1_TE_class_distribution_in_all_sig_peaks.pdf", print(lthsc1_all.sig.peaks.plot), device=cairo_pdf,width = 4, height = 4, units = c("in"))
+```
+
+## Motif enrichment analysis from differential peaks lthsc1 (all significant peaks)
+```{r}
+library(DirichletMultinomial)
+library(chromVAR)
+library(chromVARmotifs)
+
+# add motif cisbp
+hscAgingTE4 <- addMotifAnnotations(
+  ArchRProj = hscAgingTE4,
+  motifSet = "cisbp",
+  name = "Motif",
+  force = TRUE
+)
+#lthsc1Proj <- addPeakMatrix(lthsc1Proj, force = TRUE)
+#lthsc1Proj <- addBgdPeaks(lthsc1Proj)  # Required for motif deviation
+#lthsc1Proj <- addDeviationsMatrix(
+  #ArchRProj = lthsc1Proj,
+  #peakAnnotation = "Motif"
+#)
+
+# peak-based motif enrichment
+motifsUp_lthsc1 <- peakAnnoEnrichment(
+  seMarker = markerTesthsc1_OA,
+  ArchRProj = hscAgingTE4,
+  peakAnnotation = "Motif",
+  cutOff = "FDR <= 0.1 & Log2FC >= 0.5"
+)
+
+motifsUp_lthsc1 
+
+df_lthsc1 <- data.frame(TF = rownames(motifsUp_lthsc1), mlog10Padj = assay(motifsUp_lthsc1)[,1])
+df_lthsc1 <- df_lthsc1[order(df_lthsc1$mlog10Padj, decreasing = TRUE), ]
+df_lthsc1$rank <- seq_len(nrow(df_lthsc1))
+head(df_lthsc1)
+
+# plot Motifs ranking 
+top_n_labels <- 10
+label_df <- df_lthsc1[df_lthsc1$rank <= top_n_labels, ]
+
+ggUp_lthsc1 <- ggplot(df_lthsc1, aes(rank, mlog10Padj, color = mlog10Padj)) +
+  geom_point(size = 2) +
+  ggrepel::geom_label_repel(
+    data = label_df,
+    aes(x = rank, y = mlog10Padj, label = TF),
+    size = 1.5,
+    nudge_x = 2,
+    color = "black",
+    max.overlaps = 15
+  ) +
+  theme_ArchR() +
+  ylab("-log10(P-adj) Motif Enrichment") +
+  xlab("Rank Sorted TFs Enriched") +
+  scale_color_gradientn(colors = paletteContinuous(set = "comet"))
+ggUp_lthsc1
+
+plotPDF(ggUp_lthsc1, name = "Alcohol_vs_Control-LT-HSC1-Motifs-Enriched_all_peaks", width = 7, height = 7, ArchRProj = hscAgingTE4, addDOC = FALSE)
+
+## Plotting Ggplot!
+## Plotting Ggplot!
+ggUp_lthsc1
+
+```
+
+## Motif enrichment analysis in TE peaks
+```{r}
+# Start from your marker peaks SummarizedExperiment (with stats)
+markers_peaks_hsc1 <- markerTesthsc1_OA  # your original object
+
+# Add TE annotation: create a logical vector for overlap
+library(GenomicRanges)
+
+# Extract the rowData (peak coordinates)
+rd_hsc1 <- rowData(markers_peaks_hsc1)
+
+# Construct GRanges
+gr_hsc1 <- GRanges(
+  seqnames = rd_hsc1$seqnames,
+  ranges = IRanges(start = rd_hsc1$start, end = rd_hsc1$end),
+  idx = rd_hsc1$idx
+)
+
+# Assign GRanges and rownames back to marker object
+rowRanges(markers_peaks_hsc1) <- gr_hsc1
+rownames(markers_peaks_hsc1) <- rownames(markerTesthsc1_OA)
+
+# Find overlaps with TE peaks
+hits_hsc1 <- findOverlaps(rowRanges(markers_peaks_hsc1), lthsc1_tes_alcohol)
+te_flag_hsc1 <- rep(FALSE, nrow(markers_peaks_hsc1))
+te_flag_hsc1[queryHits(hits_hsc1)] <- TRUE
+
+# Add isTE flag to both the original and masked objects
+rowData(markers_peaks_hsc1)$isTE <- te_flag_hsc1
+
+# Create a masked copy
+markers_peaks_te_masked_hsc1 <- markerTesthsc1_OA
+rowData(markers_peaks_te_masked_hsc1)$isTE <- te_flag_hsc1  # ✅ Option 1 fix
+
+# Apply masking: set FDR = 1 for non-TE peaks
+is_te_hsc1 <- rowData(markers_peaks_te_masked_hsc1)$isTE
+for (col in colnames(markers_peaks_te_masked_hsc1)) {
+  assay(markers_peaks_te_masked_hsc1, "FDR")[!is_te_hsc1, col] <- 1
+}
+
+# Now run motif enrichment only on TE peaks
+enrich_motifs_te_hsc1 <- peakAnnoEnrichment(
+  seMarker = markers_peaks_te_masked_hsc1,
+  ArchRProj = hscAgingTE4,
+  peakAnnotation = "Motif",
+  cutOff = "FDR <= 0.1 & Log2FC >= 0.5"
+)
+
+# Create data frame and rank motifs
+enrich_motifs_te_hsc1_df <- data.frame(
+  TF = rownames(enrich_motifs_te_hsc1),
+  mlog10Padj = assay(enrich_motifs_te_hsc1)[,1]
+)
+enrich_motifs_te_hsc1_df <- enrich_motifs_te_hsc1_df[order(enrich_motifs_te_hsc1_df$mlog10Padj, decreasing = TRUE), ]
+enrich_motifs_te_hsc1_df$rank <- seq_len(nrow(enrich_motifs_te_hsc1_df))
+
+# Plot Motif Ranking
+top_n_labels_hsc1 <- 10
+te_label_hsc1_df <- enrich_motifs_te_hsc1_df[enrich_motifs_te_hsc1_df$rank <= top_n_labels_hsc1, ]
+
+ggTe_hsc1 <- ggplot(enrich_motifs_te_hsc1_df, aes(rank, mlog10Padj, color = mlog10Padj)) +
+  geom_point(size = 2) +
+  ggrepel::geom_label_repel(
+    data = te_label_hsc1_df,
+    aes(x = rank, y = mlog10Padj, label = TF),
+    size = 1.5,
+    nudge_x = 2,
+    color = "black",
+    max.overlaps = 15
+  ) +
+  theme_ArchR() +
+  ylab("-log10(P-adj) Motif Enrichment") +
+  xlab("Rank Sorted TFs Enriched") +
+  scale_color_gradientn(colors = paletteContinuous(set = "comet"))
+
+# Save PDF
+plotPDF(
+  ggTe_hsc1,
+  name = "Alcohol_vs_Control-LT-HSC1-Motifs-Enriched_te_peaks_only",
+  width = 7, height = 7,
+  ArchRProj = hscAgingTE4,
+  addDOC = FALSE
+)
+
+# ✅ Sanity check
+fdr_mat <- assay(markers_peaks_te_masked_hsc1, "FDR")
+all_nonTE_masked <- all(fdr_mat[!is_te_hsc1, ] == 1)
+any_TE_unmasked <- any(fdr_mat[is_te_hsc1, ] < 1)
+cat("All non-TE peaks masked (FDR=1)?", all_nonTE_masked, "\n")
+cat("Some TE peaks retained (FDR<1)?", any_TE_unmasked, "\n")
+
+```
+
+## Motif enrichment analysis for nonTE peaks
+```{r}
+# Start from your marker peaks SummarizedExperiment (with stats)
+markers_peaks_hsc1 <- markerTesthsc1_OA  # your original object
+
+# Extract the rowData (peak coordinates)
+rd_hsc1 <- rowData(markers_peaks_hsc1)
+
+# Construct GRanges
+gr_hsc1 <- GRanges(
+  seqnames = rd_hsc1$seqnames,
+  ranges = IRanges(start = rd_hsc1$start, end = rd_hsc1$end),
+  idx = rd_hsc1$idx
+)
+
+# Assign GRanges and rownames back to marker object
+rowRanges(markers_peaks_hsc1) <- gr_hsc1
+rownames(markers_peaks_hsc1) <- rownames(markerTesthsc1_OA)
+
+# Find overlaps with TE peaks
+hits_hsc1 <- findOverlaps(rowRanges(markers_peaks_hsc1), lthsc1_tes_alcohol)
+te_flag_hsc1 <- rep(FALSE, nrow(markers_peaks_hsc1))
+te_flag_hsc1[queryHits(hits_hsc1)] <- TRUE
+
+# Add isTE flag
+rowData(markers_peaks_hsc1)$isTE <- te_flag_hsc1
+
+# Create a masked copy for nonTE enrichment
+markers_peaks_nonte_masked_hsc1 <- markerTesthsc1_OA
+rowData(markers_peaks_nonte_masked_hsc1)$isTE <- te_flag_hsc1  # ✅ Option 1 fix
+
+# Apply masking: set FDR = 1 for TE peaks
+is_te_hsc1 <- rowData(markers_peaks_nonte_masked_hsc1)$isTE
+for (col in colnames(markers_peaks_nonte_masked_hsc1)) {
+  assay(markers_peaks_nonte_masked_hsc1, "FDR")[is_te_hsc1, col] <- 1
+}
+
+# Run motif enrichment on non-TE peaks only
+enrich_motifs_nonte_hsc1 <- peakAnnoEnrichment(
+  seMarker = markers_peaks_nonte_masked_hsc1,
+  ArchRProj = hscAgingTE4,
+  peakAnnotation = "Motif",
+  cutOff = "FDR <= 0.1 & Log2FC >= 0.5"
+)
+
+# Create data frame and rank motifs
+enrich_motifs_nonte_hsc1_df <- data.frame(
+  TF = rownames(enrich_motifs_nonte_hsc1),
+  mlog10Padj = assay(enrich_motifs_nonte_hsc1)[,1]
+)
+enrich_motifs_nonte_hsc1_df <- enrich_motifs_nonte_hsc1_df[order(enrich_motifs_nonte_hsc1_df$mlog10Padj, decreasing = TRUE), ]
+enrich_motifs_nonte_hsc1_df$rank <- seq_len(nrow(enrich_motifs_nonte_hsc1_df))
+
+# Plot Motif Ranking
+top_n_labels_nonte_hsc1 <- 10
+nonte_label_hsc1_df <- enrich_motifs_nonte_hsc1_df[enrich_motifs_nonte_hsc1_df$rank <= top_n_labels_nonte_hsc1, ]
+
+ggNonTe_hsc1 <- ggplot(enrich_motifs_nonte_hsc1_df, aes(rank, mlog10Padj, color = mlog10Padj)) +
+  geom_point(size = 2) +
+  ggrepel::geom_label_repel(
+    data = nonte_label_hsc1_df,
+    aes(x = rank, y = mlog10Padj, label = TF),
+    size = 1.5,
+    nudge_x = 2,
+    color = "black",
+    max.overlaps = 15
+  ) +
+  theme_ArchR() +
+  ylab("-log10(P-adj) Motif Enrichment") +
+  xlab("Rank Sorted TFs Enriched") +
+  scale_color_gradientn(colors = paletteContinuous(set = "comet"))
+
+# Save PDF
+plotPDF(
+  ggNonTe_hsc1,
+  name = "Alcohol_vs_Control-LT-HSC1-Motifs-Enriched_nonte_peaks_only",
+  width = 7, height = 7,
+  ArchRProj = hscAgingTE4,
+  addDOC = FALSE
+)
+
+# ✅ Sanity check
+fdr_mat_nonte <- assay(markers_peaks_nonte_masked_hsc1, "FDR")
+all_te_masked <- all(fdr_mat_nonte[is_te_hsc1, ] == 1)
+any_nonTE_retained <- any(fdr_mat_nonte[!is_te_hsc1, ] < 1)
+cat("All TE peaks masked (FDR=1)?", all_te_masked, "\n")
+cat("Some non-TE peaks retained (FDR<1)?", any_nonTE_retained, "\n")
+
+```
+
+## Plot UpSet plot for showing intersection between TE and non-TE associated TF motifs
+From the motif enrichment analysis of TE and non TE peaks, we got several lists of motifs including with -log0Padj value. I wonder, whether certain motifs are enriched in both TE and non TE peaks, and which are that exclusively enriched in either TE or non TE.
+```{r}
+# Filter both dataframes by significance (threshold can be adjusted)
+te_motifs_hsc1 <- subset(enrich_motifs_te_hsc1_df, mlog10Padj >= 1)[, c("TF", "mlog10Padj")]
+te_motifs_hsc1$group <- "TE"
+
+nonte_motifs_hsc1 <- subset(enrich_motifs_nonte_hsc1_df, mlog10Padj >= 1)[, c("TF", "mlog10Padj")]
+nonte_motifs_hsc1$group <- "nonTE"
+
+# Merge by TF names
+motif_combined_hsc1 <- merge(te_motifs_hsc1, nonte_motifs_hsc1, by = "TF", all = TRUE, suffixes = c("_TE", "_nonTE"))
+
+# Classify overlap category
+motif_combined_hsc1$category <- with(
+  motif_combined_hsc1,
+  ifelse(!is.na(mlog10Padj_TE) & !is.na(mlog10Padj_nonTE), "Both",
+         ifelse(!is.na(mlog10Padj_TE), "TE_only", "nonTE_only"))
+)
+
+# Prepare binary matrix for ComplexUpset
+motif_sets_hsc1 <- data.frame(
+  TF = motif_combined_hsc1$TF,
+  TE = !is.na(motif_combined_hsc1$mlog10Padj_TE),
+  nonTE = !is.na(motif_combined_hsc1$mlog10Padj_nonTE)
+)
+
+motif_sets_hsc1$mlog10Padj_TE <- motif_combined_hsc1$mlog10Padj_TE
+motif_sets_hsc1$mlog10Padj_nonTE <- motif_combined_hsc1$mlog10Padj_nonTE
+motif_sets_hsc1$mlog10Padj_sum <- rowSums(motif_sets_hsc1[, c("mlog10Padj_TE", "mlog10Padj_nonTE")], na.rm = TRUE)
+
+# Plot with ComplexUpset
+library(ComplexUpset)
+library(ggplot2)
+
+upsetplot_hsc1 <- ComplexUpset::upset(
+  motif_sets_hsc1,
+  intersect = c("TE", "nonTE"),
+  name = "Motif Set",
+  base_annotations = list(
+    'Number of TF motifs' = intersection_size()
+  )
+) + ggtitle("TF Motifs Overlap: TE vs nonTE Peaks (LT-HSC1)")
+
+print(upsetplot_hsc1)
+
+# Save plot
+ggsave("Alcohol_vs_Control-LT-HSC1-Motifs-UpSet_Plot.pdf", plot = upsetplot_hsc1, width = 7, height = 7)
+
+library(writexl)
+write_xlsx(motif_sets_hsc1, "motif_sets_lthsc1.xlsx")
+```
+## Top TF motif logo ploting
+```{r}
+## Plot motif logo
+
+library(ArchR)
+library(TFBSTools)
+library(ggseqlogo)
+
+# Convert PWMatrix to ProbMatrix
+PWMatrixToProbMatrix <- function(x){
+  if (!inherits(x, "PWMatrix")) stop("x must be a TFBSTools::PWMatrix object")
+  m <- exp(as(x, "matrix")) * bg(x) / sum(bg(x))
+  t(t(m) / colSums(m))
+}
+
+# Define your motif list
+# here I will plot top 5 motif in TE, non TE and overlap
+top5_TEmotifs_hsc1 <- motif_sets_hsc1 %>%
+  dplyr::filter(TE == TRUE & nonTE == FALSE) %>%
+  dplyr::arrange(desc(mlog10Padj_TE)) %>%
+  dplyr::slice_head(n = 5) %>%            # pull top 5 TE peaks associated motifs
+  dplyr::pull(TF)
+top5_TEmotifs_hsc1
+
+top5_nonTEmotifs_hsc1 <- motif_sets_hsc1 %>%
+  dplyr::filter(TE == FALSE & nonTE == TRUE) %>%
+  dplyr::arrange(desc(mlog10Padj_TE)) %>%
+  dplyr::slice_head(n = 5) %>%            # pull top 5 nonTE peaks associated motifs
+  dplyr::pull(TF)
+top5_nonTEmotifs_hsc1
+
+top5_bothTEandNonTE_hsc1 <- motif_sets_hsc1 %>%
+  dplyr::filter(TE == TRUE & nonTE == TRUE) %>%
+  dplyr::arrange(desc(mlog10Padj_TE)) %>%
+  dplyr::slice_head(n = 5) %>%            # pull top 5 nonTE peaks associated motifs
+  dplyr::pull(TF)
+top5_bothTEandNonTE_hsc1
+
+motif_list <- c(top5_TEmotifs_hsc1, top5_nonTEmotifs_hsc1, top5_bothTEandNonTE_hsc1)
+
+# Load motifs
+motif_pwms <- getPeakAnnotation(hscAgingTE4, "Motif")$motifs
+
+# Sanitize motif list
+valid_motifs <- motif_list[motif_list %in% names(motif_pwms)]
+invalid_motifs <- setdiff(motif_list, names(motif_pwms))
+if (length(invalid_motifs) > 0) warning("These motifs not found: ", paste(invalid_motifs, collapse = ", "))
+
+# Build PPM list
+ppm_list <- lapply(valid_motifs, function(tf) {
+  pwm <- motif_pwms[[tf]]
+  if (inherits(pwm, "PWMatrix")) {
+    PWMatrixToProbMatrix(pwm)
+  } else {
+    warning(sprintf("Motif %s is not a PWMatrix (class: %s)", tf, class(pwm)))
+    NULL
+  }
+})
+names(ppm_list) <- valid_motifs
+ppm_list <- ppm_list[!sapply(ppm_list, is.null)]  # remove NULLs
+
+motifslogo_hscAgingTE4 <- ggseqlogo(ppm_list, method = "bits", ncol = 1)
+
+ggsave("hsc1_OA_motifs_logo.pdf", plot = print(motifslogo_hscAgingTE4), width = 5, height = 20)
+
+
+plotPDF(motifslogo_hscAgingTE4, 
+        name = "hsc1_OA_motifs_logo", 
+        width = 10, 
+        height = 20, 
+        ArchRProj = hscAgingTE4, 
+        addDOC = FALSE)
+
+```
+
+## Visualize plotBrowserTrack of TE peaks in LT-HSC1
+```{r}
+# example coordinates of TE of interest
+lthsc1_alcohol_all_peaks_gr<- getMarkers(markerTesthsc1_OA, cutOff = "FDR <= 0.05 & Log2FC >= 0.58", returnGR = TRUE)[c("LT_HSC1_Old alcohol")]
+
+lthsc1_alcohol_all_peaks<-lthsc1_alcohol_all_peaks_gr$`LT_HSC1_Old alcohol` # all significant peaks in lthsc calculated from getFeatureMarkers with above threshold
+all_te_peaks<-lthsc1_tes_alcohol # all significant TE peaks
+LINE_te_peaks<- subset(lthsc1_tes_alcohol, name == "LINE")
+SINE_te_peaks<- subset(lthsc1_tes_alcohol, name == "SINE")
+LTR_te_peaks<- subset(lthsc1_tes_alcohol, name == "LTR")
+DNA_te_peaks<- subset(lthsc1_tes_alcohol, name == "DNA")
+Satellite_te_peaks<- subset(lthsc1_tes_alcohol, name == "Satellite")
+
+lthsc1_alcohol_peaks_list<- list(
+  all_peaks = lthsc1_alcohol_all_peaks,
+  all_te_peaks = all_te_peaks,
+  LINE_te_peaks = LINE_te_peaks,
+  SINE_te_peaks = SINE_te_peaks,
+  LTR_te_peaks = LTR_te_peaks,
+  DNA_te_peaks = DNA_te_peaks,
+  Satellite_te_peaks = Satellite_te_peaks
+)
+
+gene_anno <- getGeneAnnotation(hscAgingTE4)
+selected_gene_region <- gene_anno$genes[which(gene_anno$genes$symbol == "Spi1")]
+region_gr <- resize(selected_gene_region, width(selected_gene_region) + 50000, fix = "center")
+
+#selected_gene_region <- GRanges("chr5", IRanges(75827907, 75829907))
+#region_gr <- resize(selected_gene_region, width(selected_gene_region) + 50000, fix = "center")
+
+groupcells<-c("LT_HSC1_Old alcohol", "LT_HSC1_Old control") # to plot LT_HSC2 OA and OC
+
+browser_track <- plotBrowserTrack(
+  ArchRProj = hscAgingTE4,
+  groupBy = "ClusterCondition2",
+  region = region_gr,
+  features = lthsc1_alcohol_peaks_list,
+  useGroups = groupcells  
+  #borderWidth = 0.5
+  #ylim = 0.5
+)
+grid::grid.newpage()
+#grid::grid.draw(browser_track)
+grid::grid.draw(browser_track[[1]])
+
+plotPDF(browser_track, name = "LT_HSC1_Spi1_peaks_overlap_plotTrack", width = 10, height = 8, ArchRProj = hscAgingTE4, addDOC = FALSE)
+```
+## Differential accesibility analysis of gene
+```{r}
+DAgeneshsc1<-getMarkerFeatures(
+  ArchRProj = hscAgingTE4,
+  useMatrix = "GeneScoreMatrix",
+  groupBy = "ClusterCondition2",
+  testMethod = "binomial",
+  bias = c("TSSEnrichment", "log10(nFrags)"),
+  useGroups = "LT_HSC1_Old alcohol",
+  bgdGroups = "LT_HSC1_Old control",
+  binarize = TRUE
+)
+
+DAgeneshsc1MA<- plotMarkers(seMarker = DAgeneshsc1, name = "LT_HSC1_Old alcohol", cutOff = "FDR <= 0.05 & abs(Log2FC) >= 0.58", plotAs = "MA")
+DAgeneshsc1MA
+
+DAgeneshsc1List <- getMarkers(DAgeneshsc1, cutOff = "FDR <= 0.05 & Log2FC >= 0.58", returnGR = FALSE)
+DAgeneshsc1List
+
+DAgeneshsc1List_df<-DAgeneshsc1List$`LT_HSC1_Old alcohol` %>% as.data.frame()
+library(writexl)
+write_xlsx(DAgeneshsc1List_df, "DAgenes_lthsc1.xlsx")
+```
+
+
+#13 Analysis on LTHSC2
+## Differential peak analysis of OA vs OC LT-HSC2
+```{r}
+# calculate OA vs OC LT-HSC2
+markerTesthsc2_OA <- getMarkerFeatures(
+  ArchRProj = hscAgingTE4, 
+  useMatrix = "PeakMatrix",
+  groupBy = "ClusterCondition2",
+  testMethod = "binomial",
+  bias = c("TSSEnrichment", "log10(nFrags)"),
+  useGroups = "LT_HSC2_Old alcohol",
+  bgdGroups = "LT_HSC2_Old control",
+  binarize = TRUE
+)
+# plot differential peaks OA vs OC
+pmahsc2_OAvsOC <- plotMarkers(seMarker = markerTesthsc2_OA, name = "LT_HSC2_Old alcohol", cutOff = "FDR <= 0.05 & abs(Log2FC) >= 0.58", plotAs = "MA")
+pmahsc2_OAvsOC
+
+# get the DA peaks for OA vs OC threshold FDR <= 0.05 Log2FC >= 0.58
+markerListOAhsc2 <- getMarkers(markerTesthsc2_OA, cutOff = "FDR <= 0.05 & Log2FC >= 0.58", returnGR = TRUE)
+markerListOAhsc2
+
+################
+# calculate OC vs OA LTHSC2
+markerTesthsc2_OC <- getMarkerFeatures(
+  ArchRProj = hscAgingTE4, 
+  useMatrix = "PeakMatrix",
+  groupBy = "ClusterCondition2",
+  testMethod = "binomial",
+  bias = c("TSSEnrichment", "log10(nFrags)"),
+  useGroups = "LT_HSC2_Old control",
+  bgdGroups = "LT_HSC2_Old alcohol",
+  binarize = TRUE
+)
+
+# plot differential peaks OC vs OA
+pmahsc2_OCvsOA <- plotMarkers(seMarker = markerTesthsc2_OC, name = "LT_HSC2_Old control", cutOff =  "FDR <= 0.05 & abs(Log2FC) >= 0.58", plotAs = "MA")
+
+# get the DA peaks for OC vs OA threshold FDR <= 0.05 Log2FC >= 0.58
+markerListOChsc2 <- getMarkers(markerTesthsc2_OC, cutOff = "FDR <= 0.05 & Log2FC >= 0.58", returnGR = TRUE)
+markerListOAhsc2$`LT_HSC2_Old alcohol`
+markerListOChsc2$`LT_HSC2_Old control`
+
+
+plotPDF(pmahsc2_OAvsOC, name = "MAplot_OA_vs_OC_LT_HSC2.pdf", width = 5, height = 5, ArchRProj = hscAgingTE4, addDOC = FALSE)
+
+```
+
+## Visualize genomic distribution of TE insertion overlaping with atac peaks in lthsc2
+```{r}
+# get significant atac-seq peaks from each condition
+lthsc2_alcohol_peaks<- markerListOAhsc2$`LT_HSC2_Old alcohol`
+lthsc2_control_peaks<- markerListOChsc2$`LT_HSC2_Old control`
+# get repeatmasker annotation as GRanges
+#library(rtracklayer)
+#rmsk <- import("te.bed")  # adjust filename
+
+# convert the peaks dataframe into GRanges
+library(GenomicRanges)
+
+#lthsc2_alcohol_peaks_gr <- GRanges(
+ # seqnames = lthsc2_alcohol_peaks$seqnames,
+  #ranges = IRanges(
+   # start = lthsc2_alcohol_peaks$start,
+    #end = lthsc2_alcohol_peaks$end
+  #)
+#)
+
+#lthsc2_control_peaks_gr <- GRanges(
+ # seqnames = lthsc2_control_peaks$seqnames,
+  #ranges = IRanges(
+   # start = lthsc2_control_peaks$start,
+    #end = lthsc2_control_peaks$end
+  #)
+#)
+
+lthsc2_alcohol_peaks_gr<- lthsc2_alcohol_peaks
+lthsc2_control_peaks_gr<- lthsc2_control_peaks
+
+# find overlap atac peaks and TEs
+library(GenomicRanges)
+#lthsc2_ov_alcohol  <- findOverlaps(lthsc2_alcohol_peaks_gr, rmsk)
+#lthsc2_ov_control <- findOverlaps(lthsc2_control_peaks_gr, rmsk)
+lthsc2_ov_alcohol <- findOverlaps(lthsc2_alcohol_peaks_gr, te_gr_clean) # find overlaps between peaks and TE insertion in alcohol
+lthsc2_ov_control <- findOverlaps(lthsc2_control_peaks_gr, te_gr_clean) # find overlaps between peaks and TE insertion in control
+
+# Get the overlapping TEs:
+#lthsc2_tes_alcohol <- rmsk[subjectHits(lthsc2_ov_alcohol)]
+#lthsc2_tes_control <- rmsk[subjectHits(lthsc2_ov_control)]
+lthsc2_tes_alcohol <- te_gr_clean[subjectHits(lthsc2_ov_alcohol)]
+lthsc2_tes_control <- te_gr_clean[subjectHits(lthsc2_ov_control)]
+
+# Annotate TE with genomic regions
+library(ChIPseeker)
+library(TxDb.Mmusculus.UCSC.mm10.knownGene)
+
+txdb <- TxDb.Mmusculus.UCSC.mm10.knownGene
+
+lthsc2_anno_alcohol <- annotatePeak(lthsc2_tes_alcohol, TxDb = txdb, tssRegion = c(-2000, 200))
+lthsc2_anno_control <- annotatePeak(lthsc2_tes_control, TxDb = txdb, tssRegion = c(-2000, 200))
+
+# feature mapping function
+#map_feature <- function(annotation_vec) {
+ # feature <- ifelse(grepl("^Promoter", annotation_vec), annotation_vec,
+  #           ifelse(grepl("^5' UTR", annotation_vec), "5' UTR",
+   #          ifelse(grepl("^3' UTR", annotation_vec), "3' UTR",
+    #         ifelse(grepl("^1st Exon", annotation_vec), "1st Exon",
+     #        ifelse(grepl("^Exon", annotation_vec), "Other Exon",
+      #       ifelse(grepl("^1st Intron", annotation_vec), "1st Intron",
+       #      ifelse(grepl("^Intron", annotation_vec), "Other Intron",
+        #     ifelse(grepl("^Downstream", annotation_vec), "Downstream (<=300)",
+         #    ifelse(grepl("^Distal Intergenic", annotation_vec), "Distal Intergenic", #"Unknown")))))))))
+ # return(feature)
+#}
+
+map_feature <- function(annotation_vec) {
+  case_when(
+    grepl("^Promoter", annotation_vec) ~ annotation_vec,
+    grepl("^5' UTR", annotation_vec) ~ "5' UTR",
+    grepl("^3' UTR", annotation_vec) ~ "3' UTR",
+    grepl("exon 1 of", annotation_vec) ~ "1st Exon",
+    grepl("^Exon", annotation_vec) ~ "Other Exon",
+    grepl("intron 1 of", annotation_vec) ~ "1st Intron",
+    grepl("^Intron", annotation_vec) ~ "Other Intron",
+    grepl("^Downstream", annotation_vec) ~ "Downstream (<=300)",
+    grepl("^Distal Intergenic", annotation_vec) ~ "Distal Intergenic",
+    TRUE ~ "Unknown"
+  )
+}
+#_______________
+# prepare alcohol and control data frames
+library(dplyr)
+lthsc2_df_alcohol <- as.data.frame(lthsc2_anno_alcohol) %>%
+  mutate(condition = "Old alcohol",
+         feature = map_feature(annotation))
+
+lthsc2_df_control <- as.data.frame(lthsc2_anno_control) %>%
+  mutate(condition = "Old control",
+         feature = map_feature(annotation))
+
+lthsc2_table_alcohol <- table(lthsc2_df_alcohol$feature, lthsc2_df_alcohol$name)
+lthsc2_table_control <- table(lthsc2_df_control$feature, lthsc2_df_control$name)
+
+library(dplyr)
+lthsc2_df_alcohol %>%
+  group_by(name, feature) %>%
+  summarize(count = n()) %>%
+  mutate(condition = "Old alcohol") -> lthsc2_summary_alcohol
+
+lthsc2_df_control %>%
+  group_by(name, feature) %>%
+  summarize(count = n()) %>%
+  mutate(condition = "Old control") -> lthsc2_summary_control
+
+lthsc2_summary_df <- bind_rows(lthsc2_summary_control, lthsc2_summary_alcohol)
+# calculate proportion
+lthsc2_summary_df <- lthsc2_summary_df %>%
+  group_by(condition, name) %>%
+  mutate(prop = count / sum(count))
+
+feature_order <- c("Promoter (<=1kb)", "Promoter (1-2kb)", "5' UTR", "1st Exon", 
+                   "Other Exon", "1st Intron", "Other Intron", "3' UTR", 
+                   "Downstream (<=300)", "Distal Intergenic")
+
+name_order <- c("LINE", "SINE", "LTR", "DNA", "Satellite")
+condition_order <- c("Old control", "Old alcohol")
+
+lthsc2_summary_df$feature <- factor(lthsc2_summary_df$feature, levels = feature_order)
+lthsc2_summary_df$name <- factor(lthsc2_summary_df$name, levels = name_order)
+lthsc2_summary_df$condition <- factor(lthsc2_summary_df$condition, levels = c("Old control", "Old alcohol")
+)
+#__________________
+# plot into stacked barplot
+library(ggplot2)
+genomic_feature_colors <- c(
+  "Promoter (<=1kb)"      = "#E41A1C",   # red
+  "Promoter (1-2kb)"      = "#FF7F00",   # orange
+  "5' UTR"                = "#984EA3",   # purple
+  "3' UTR"                = "#F781BF",   # pink
+  "1st Exon"              = "#4DAF4A",   # green
+  "Other Exon"            = "#A65628",   # brown
+  "1st Intron"            = "#377EB8",   # blue
+  "Other Intron"          = "#999999",   # grey
+  "Downstream (<=300)"    = "#FFFF33",   # yellow
+  "Distal Intergenic"     = "#CCCCCC"    # light grey
+)
+
+lthsc2_te_genomic_distribution<-ggplot(lthsc2_summary_df, aes(x = condition, y = prop, fill = feature)) +
+  geom_bar(stat = "identity") +
+  facet_wrap(~name) +
+  theme_bw() + 
+  scale_fill_manual(values = genomic_feature_colors) +
+  labs(x = "TE Class", y = "Proportion of overlapping peaks", fill = "Genomic Context",
+       title = "Genomic localization of TE overlapping with LT-HSC2 peaks")
+lthsc2_te_genomic_distribution
+
+ggsave("LT_HSC2_TE_Peaks_overlap.distribution.pdf", print(lthsc2_te_genomic_distribution), device=cairo_pdf,width = 8, height = 5, units = c("in"))
+
+```
+
+## Calculate percentage of each TE class within all significant peaks in lthsc2
+next, i want to answer, how many percentages of each TE class within all total significant differentially open peaks?. 
+
+```{r}
+# get overlap between te_peaks genomic regions with the all significant peaks genomic regions
+lthsc2_alcohol_peaks_gr_modified<-lthsc2_alcohol_peaks_gr
+hits_lthsc2_alcohol<- findOverlaps(lthsc2_alcohol_peaks_gr_modified, lthsc2_tes_alcohol, ignore.strand = FALSE) # or FALSE if strand matters
+
+lthsc2_control_peaks_gr_modified<-lthsc2_control_peaks_gr
+hits_lthsc2_control <- findOverlaps(lthsc2_control_peaks_gr_modified, lthsc2_tes_control, ignore.strand = TRUE) # or FALSE if strand matters
+
+
+### after getting the overlapping hits, transfer the information to all significant peaks GRanges
+# old alcohol
+lthsc2_alcohol_peaks_gr_modified$name <- NA
+lthsc2_alcohol_peaks_gr_modified$family <- NA
+lthsc2_alcohol_peaks_gr_modified$species <- NA
+
+lthsc2_alcohol_peaks_gr_modified$name[queryHits(hits_lthsc2_alcohol)] <- mcols(lthsc2_tes_alcohol)$name[subjectHits(hits_lthsc2_alcohol)] # add TE class
+
+lthsc2_alcohol_peaks_gr_modified$family[queryHits(hits_lthsc2_alcohol)] <- mcols(lthsc2_tes_alcohol)$family[subjectHits(hits_lthsc2_alcohol)] # add TE family
+
+lthsc2_alcohol_peaks_gr_modified$species[queryHits(hits_lthsc2_alcohol)] <- mcols(lthsc2_tes_alcohol)$species[subjectHits(hits_lthsc2_alcohol)] # add TE species
+
+lthsc2_alcohol_peaks_gr_modified
+
+# old control
+lthsc2_control_peaks_gr_modified$name <- NA
+lthsc2_control_peaks_gr_modified$family <- NA
+lthsc2_control_peaks_gr_modified$species <- NA
+
+lthsc2_control_peaks_gr_modified$name[queryHits(hits_lthsc2_control)] <- mcols(lthsc2_tes_control)$name[subjectHits(hits_lthsc2_control)]
+
+lthsc2_control_peaks_gr_modified$family[queryHits(hits_lthsc2_control)] <- mcols(lthsc2_tes_control)$family[subjectHits(hits_lthsc2_control)]
+
+lthsc2_control_peaks_gr_modified$species[queryHits(hits_lthsc2_control)] <- mcols(lthsc2_tes_control)$species[subjectHits(hits_lthsc2_control)]
+
+lthsc2_control_peaks_gr_modified
+
+### add genomic annotations in this
+# Annotate TE with genomic regions
+library(ChIPseeker)
+library(TxDb.Mmusculus.UCSC.mm10.knownGene)
+txdb <- TxDb.Mmusculus.UCSC.mm10.knownGene
+
+lthsc2_alcohol_all_sigpeaks_anno <- annotatePeak(lthsc2_alcohol_peaks_gr_modified, TxDb = txdb, tssRegion = c(-2000, 200))
+lthsc2_alcohol_all_sigpeaks_anno
+lthsc2_control_all_sigpeaks_anno <- annotatePeak(lthsc2_control_peaks_gr_modified, TxDb = txdb, tssRegion = c(-2000, 200))
+lthsc2_control_all_sigpeaks_anno
+
+# function to help annotation process
+library(dplyr)
+map_feature <- function(annotation_vec) {
+  case_when(
+    grepl("^Promoter", annotation_vec) ~ annotation_vec,
+    grepl("^5' UTR", annotation_vec) ~ "5' UTR",
+    grepl("^3' UTR", annotation_vec) ~ "3' UTR",
+    grepl("exon 1 of", annotation_vec) ~ "1st Exon",
+    grepl("^Exon", annotation_vec) ~ "Other Exon",
+    grepl("intron 1 of", annotation_vec) ~ "1st Intron",
+    grepl("^Intron", annotation_vec) ~ "Other Intron",
+    grepl("^Downstream", annotation_vec) ~ "Downstream (<=300)",
+    grepl("^Distal Intergenic", annotation_vec) ~ "Distal Intergenic",
+    TRUE ~ "Unknown"
+  )
+}
+
+lthsc2_alcohol_all_peaks_Df <- as.data.frame(lthsc2_alcohol_all_sigpeaks_anno) %>%
+  mutate(condition = "Old alcohol",
+         feature = map_feature(annotation))
+lthsc2_alcohol_all_peaks_Df  <- lthsc2_alcohol_all_peaks_Df  %>%
+  mutate(name = ifelse(is.na(name), "nonTE", name)) # replace NA as nonTE
+lthsc2_alcohol_all_peaks_Df  <- lthsc2_alcohol_all_peaks_Df  %>%
+  mutate(family = ifelse(is.na(family), "nonTE", family)) # replace NA as nonTE
+lthsc2_alcohol_all_peaks_Df  <- lthsc2_alcohol_all_peaks_Df  %>%
+  mutate(species = ifelse(is.na(species), "nonTE", species)) # replace NA as nonTE
+
+lthsc2_control_all_peaks_Df <- as.data.frame(lthsc2_control_all_sigpeaks_anno) %>%
+  mutate(condition = "Old control",
+         feature = map_feature(annotation))
+lthsc2_control_all_peaks_Df  <- lthsc2_control_all_peaks_Df  %>%
+  mutate(name = ifelse(is.na(name), "nonTE", name)) # replace NA as nonTE
+lthsc2_control_all_peaks_Df  <- lthsc2_control_all_peaks_Df  %>%
+  mutate(family = ifelse(is.na(family), "nonTE", family)) # replace NA as nonTE
+lthsc2_control_all_peaks_Df  <- lthsc2_control_all_peaks_Df  %>%
+  mutate(species = ifelse(is.na(species), "nonTE", species)) # replace NA as nonTE
+
+library(dplyr)
+lthsc2_alcohol_all_peaks_Df %>%
+  group_by(condition, name) %>%
+  summarize(count = n()) %>%
+  mutate(condition = "Old alcohol") -> lthsc2_all_sigpeaks_summary_alcohol
+
+lthsc2_control_all_peaks_Df %>%
+  group_by(condition, name) %>%
+  summarize(count = n()) %>%
+  mutate(condition = "Old control") -> lthsc2_all_sigpeaks_summary_control
+
+lthsc2_all_sig_peaks_summary_df <- bind_rows(lthsc2_all_sigpeaks_summary_control, lthsc2_all_sigpeaks_summary_alcohol)
+
+# calculate proportion by condition and TE classes
+lthsc2_all_sig_peaks_summary_df <- lthsc2_all_sig_peaks_summary_df %>%
+  group_by(condition) %>%
+  mutate(prop = count / sum(count))
+
+feature_colors <- c(
+  "LINE"      = "#E41A1C",   # red
+  "SINE"      = "#4DAF4A",   # green
+  "LTR"       = "#377EB8",   # blue
+  "DNA"       = "#A65628",   # grey
+  "Satellite" = "#FFFF33",  # yellow
+  "nonTE"     = "#999999" # dark grey
+)
+
+
+# relevel the order
+lthsc2_all_sig_peaks_summary_df$name <- factor(lthsc2_all_sig_peaks_summary_df$name, levels = c("LINE", "SINE", "LTR", "DNA", "Satellite", "nonTE"))
+
+lthsc2_all_sig_peaks_summary_df$condition <- factor(lthsc2_all_sig_peaks_summary_df$condition, levels = c("Old control", "Old alcohol"))
+
+lthsc2_all.sig.peaks.plot<-ggplot(lthsc2_all_sig_peaks_summary_df, aes(x = condition, y = prop, fill = name)) +
+  geom_bar(stat = "identity") +
+  theme_bw() + 
+  scale_fill_manual(values = feature_colors) +
+  labs(x = "Condition", y = "Proportion of all atac peaks", fill = "TE classes",
+       title = "Distribution of all significant peaks 
+       based on TE classes LT-HSC2")
+lthsc2_all.sig.peaks.plot
+
+ggsave("LT_HSC2_TE_class_distribution_in_all_sig_peaks.pdf", print(lthsc2_all.sig.peaks.plot), device=cairo_pdf,width = 4, height = 4, units = c("in"))
+```
+
+## Combined the LTHSC1 and LTHSC2 TE and nonTE distribution barplot
+```{r}
+library(dplyr)
+lthsc1_all_sig_peaks_summary_df2<- lthsc1_all_sig_peaks_summary_df %>%
+  group_by(condition) %>%
+  mutate(cluster = "LT_HSC1")
+
+lthsc2_all_sig_peaks_summary_df2<- lthsc2_all_sig_peaks_summary_df %>%
+  group_by(condition) %>%
+  mutate(cluster = "LT_HSC2")
+
+all_sig_peaks_te_class_distribution<-bind_rows(lthsc1_all_sig_peaks_summary_df2, lthsc2_all_sig_peaks_summary_df2)
+
+all_sig_peaks_te_class_distribution<-as.data.frame(all_sig_peaks_te_class_distribution)
+write.table(all_sig_peaks_te_class_distribution, row.names = FALSE, "all.sig.peaks.by.te.class.xls", sep="\t")
+
+lthsc1_and_lthsc2_all_sig_peaks_by_te_plot<-ggplot(all_sig_peaks_te_class_distribution, aes(x = condition, y = prop, fill = name)) +
+  geom_bar(stat = "identity") +
+  facet_wrap(~cluster) +
+  theme_bw() + 
+  scale_fill_manual(values = feature_colors) +
+  labs(x = "TE Class", y = "Proportion of all significant atac peaks", fill = "TE classes",
+       title = "Distribution of all significant atac peaks 
+       based on TE classes in LT-HSC")
+lthsc1_and_lthsc2_all_sig_peaks_by_te_plot
+
+ggsave("LT_HSC_TE_class_distribution_in_all_sig_atac_peaks.pdf", print(lthsc1_and_lthsc2_all_sig_peaks_by_te_plot), device=cairo_pdf,width = 5, height = 5, units = c("in"))
+```
+
+## Motif enrichment analysis from differential peaks lthsc2
+```{r}
+# add motif cisbp
+hscAgingTE4 <- addMotifAnnotations(
+  ArchRProj = hscAgingTE4,
+  motifSet = "cisbp",
+  name = "Motif",
+  force = TRUE
+)
+
+# peak-based motif enrichment
+motifsUp_lthsc2 <- peakAnnoEnrichment(
+  seMarker = markerTesthsc2_OA,
+  ArchRProj = hscAgingTE4,
+  peakAnnotation = "Motif",
+  cutOff = "FDR <= 0.1 & Log2FC >= 0.5"
+)
+
+motifsUp_lthsc2 
+
+df_lthsc2 <- data.frame(
+  TF = rownames(motifsUp_lthsc2),
+  mlog10Padj = assay(motifsUp_lthsc2)[,1]
+)
+df_lthsc2 <- df_lthsc2[order(df_lthsc2$mlog10Padj, decreasing = TRUE), ]
+df_lthsc2$rank <- seq_len(nrow(df_lthsc2))
+head(df_lthsc2)
+
+# plot Motifs ranking 
+top_n_labels <- 10
+label_df <- df_lthsc2[df_lthsc2$rank <= top_n_labels, ]
+
+ggUp_lthsc2 <- ggplot(df_lthsc2, aes(rank, mlog10Padj, color = mlog10Padj)) +
+  geom_point(size = 2) +
+  ggrepel::geom_label_repel(
+    data = label_df,
+    aes(x = rank, y = mlog10Padj, label = TF),
+    size = 1.5,
+    nudge_x = 2,
+    color = "black",
+    max.overlaps = 15
+  ) +
+  theme_ArchR() +
+  ylab("-log10(P-adj) Motif Enrichment") +
+  xlab("Rank Sorted TFs Enriched") +
+  scale_color_gradientn(colors = paletteContinuous(set = "comet"))
+
+ggUp_lthsc2
+
+plotPDF(
+  ggUp_lthsc2,
+  name = "Alcohol_vs_Control-LT-HSC2-Motifs-Enriched_all_peaks",
+  width = 7,
+  height = 7,
+  ArchRProj = hscAgingTE4,
+  addDOC = FALSE
+)
+
+```
+
+## Motif analysis for TE peaks
+```{r}
+# Start from your marker peaks SummarizedExperiment (with stats)
+markers_peaks_hsc2 <- markerTesthsc2_OA  # original markerTest output
+
+# Add TE annotation: create a logical vector for overlap
+library(GenomicRanges)
+
+# Extract the rowData (peak coordinates)
+rd_hsc2 <- rowData(markers_peaks_hsc2)
+
+# Construct GRanges
+gr_hsc2 <- GRanges(
+  seqnames = rd_hsc2$seqnames,
+  ranges = IRanges(start = rd_hsc2$start, end = rd_hsc2$end),
+  idx = rd_hsc2$idx
+)
+
+# Assign GRanges and rownames back to marker object
+rowRanges(markers_peaks_hsc2) <- gr_hsc2
+rownames(markers_peaks_hsc2) <- rownames(markerTesthsc2_OA)
+
+# Find overlaps with TE peaks
+hits_hsc2 <- findOverlaps(rowRanges(markers_peaks_hsc2), lthsc2_tes_alcohol)
+te_flag_hsc2 <- rep(FALSE, nrow(markers_peaks_hsc2))
+te_flag_hsc2[queryHits(hits_hsc2)] <- TRUE
+
+# Add isTE flag to both the original and masked objects
+rowData(markers_peaks_hsc2)$isTE <- te_flag_hsc2
+
+# Create a masked copy
+markers_peaks_te_masked_hsc2 <- markerTesthsc2_OA
+rowData(markers_peaks_te_masked_hsc2)$isTE <- te_flag_hsc2  # ✅ Option 1 fix
+
+# Apply masking: set FDR = 1 for non-TE peaks
+is_te_hsc2 <- rowData(markers_peaks_te_masked_hsc2)$isTE
+for (col in colnames(markers_peaks_te_masked_hsc2)) {
+  assay(markers_peaks_te_masked_hsc2, "FDR")[!is_te_hsc2, col] <- 1
+}
+
+# Now run motif enrichment only on TE peaks
+enrich_motifs_te_hsc2 <- peakAnnoEnrichment(
+  seMarker = markers_peaks_te_masked_hsc2,
+  ArchRProj = hscAgingTE4,
+  peakAnnotation = "Motif",
+  cutOff = "FDR <= 0.1 & Log2FC >= 0.5"
+)
+
+# Create data frame and rank motifs
+enrich_motifs_te_hsc2_df <- data.frame(
+  TF = rownames(enrich_motifs_te_hsc2),
+  mlog10Padj = assay(enrich_motifs_te_hsc2)[,1]
+)
+enrich_motifs_te_hsc2_df <- enrich_motifs_te_hsc2_df[order(enrich_motifs_te_hsc2_df$mlog10Padj, decreasing = TRUE), ]
+enrich_motifs_te_hsc2_df$rank <- seq_len(nrow(enrich_motifs_te_hsc2_df))
+
+# Plot Motif Ranking
+top_n_labels_hsc2 <- 10
+te_label_hsc2_df <- enrich_motifs_te_hsc2_df[enrich_motifs_te_hsc2_df$rank <= top_n_labels_hsc2, ]
+
+ggTe_hsc2 <- ggplot(enrich_motifs_te_hsc2_df, aes(rank, mlog10Padj, color = mlog10Padj)) +
+  geom_point(size = 2) +
+  ggrepel::geom_label_repel(
+    data = te_label_hsc2_df,
+    aes(x = rank, y = mlog10Padj, label = TF),
+    size = 1.5,
+    nudge_x = 2,
+    color = "black",
+    max.overlaps = 15
+  ) +
+  theme_ArchR() +
+  ylab("-log10(P-adj) Motif Enrichment") +
+  xlab("Rank Sorted TFs Enriched") +
+  scale_color_gradientn(colors = paletteContinuous(set = "comet"))
+
+# Save PDF
+plotPDF(
+  ggTe_hsc2,
+  name = "Alcohol_vs_Control-LT-HSC2-Motifs-Enriched_te_peaks_only",
+  width = 7, height = 7,
+  ArchRProj = hscAgingTE4,
+  addDOC = FALSE
+)
+
+# ✅ Sanity check
+fdr_mat_hsc2 <- assay(markers_peaks_te_masked_hsc2, "FDR")
+all_nonTE_masked_hsc2 <- all(fdr_mat_hsc2[!is_te_hsc2, ] == 1)
+any_TE_unmasked_hsc2 <- any(fdr_mat_hsc2[is_te_hsc2, ] < 1)
+cat("All non-TE peaks masked (FDR=1)?", all_nonTE_masked_hsc2, "\n")
+cat("Some TE peaks retained (FDR<1)?", any_TE_unmasked_hsc2, "\n")
+
+```
+
+## Motif enrichment analysis for nonTE peaks
+```{r}
+# Start from your marker peaks SummarizedExperiment (with stats)
+markers_peaks_lthsc2 <- markerTesthsc2_OA  # original object for hscAgingTE4
+
+# Extract the rowData (peak coordinates)
+rd_lthsc2 <- rowData(markers_peaks_lthsc2)
+
+# Construct GRanges
+gr_lthsc2 <- GRanges(
+  seqnames = rd_lthsc2$seqnames,
+  ranges = IRanges(start = rd_lthsc2$start, end = rd_lthsc2$end),
+  idx = rd_lthsc2$idx
+)
+
+# Assign GRanges and rownames back to marker object
+rowRanges(markers_peaks_lthsc2) <- gr_lthsc2
+rownames(markers_peaks_lthsc2) <- rownames(markerTesthsc2_OA)
+
+# Find overlaps with TE peaks
+hits_lthsc2 <- findOverlaps(rowRanges(markers_peaks_lthsc2), lthsc2_tes_alcohol)
+te_flag_lthsc2 <- rep(FALSE, nrow(markers_peaks_lthsc2))
+te_flag_lthsc2[queryHits(hits_lthsc2)] <- TRUE
+
+# Add isTE flag
+rowData(markers_peaks_lthsc2)$isTE <- te_flag_lthsc2
+
+# Create a masked copy for nonTE enrichment
+markers_peaks_nonte_masked_lthsc2 <- markerTesthsc2_OA
+rowData(markers_peaks_nonte_masked_lthsc2)$isTE <- te_flag_lthsc2  # ✅ Option 1 fix
+
+# Apply masking: set FDR = 1 for TE peaks
+is_te_lthsc2 <- rowData(markers_peaks_nonte_masked_lthsc2)$isTE
+for (col in colnames(markers_peaks_nonte_masked_lthsc2)) {
+  assay(markers_peaks_nonte_masked_lthsc2, "FDR")[is_te_lthsc2, col] <- 1
+}
+
+# Run motif enrichment on non-TE peaks only
+enrich_motifs_nonte_lthsc2 <- peakAnnoEnrichment(
+  seMarker = markers_peaks_nonte_masked_lthsc2,
+  ArchRProj = hscAgingTE4,
+  peakAnnotation = "Motif",
+  cutOff = "FDR <= 0.1 & Log2FC >= 0.5"
+)
+
+# Create data frame and rank motifs
+enrich_motifs_nonte_lthsc2_df <- data.frame(
+  TF = rownames(enrich_motifs_nonte_lthsc2),
+  mlog10Padj = assay(enrich_motifs_nonte_lthsc2)[,1]
+)
+enrich_motifs_nonte_lthsc2_df <- enrich_motifs_nonte_lthsc2_df[order(enrich_motifs_nonte_lthsc2_df$mlog10Padj, decreasing = TRUE), ]
+enrich_motifs_nonte_lthsc2_df$rank <- seq_len(nrow(enrich_motifs_nonte_lthsc2_df))
+
+# Plot Motif Ranking
+top_n_labels_nonte_lthsc2 <- 10
+nonte_label_lthsc2_df <- enrich_motifs_nonte_lthsc2_df[enrich_motifs_nonte_lthsc2_df$rank <= top_n_labels_nonte_lthsc2, ]
+
+ggNonTe_lthsc2 <- ggplot(enrich_motifs_nonte_lthsc2_df, aes(rank, mlog10Padj, color = mlog10Padj)) +
+  geom_point(size = 2) +
+  ggrepel::geom_label_repel(
+    data = nonte_label_lthsc2_df,
+    aes(x = rank, y = mlog10Padj, label = TF),
+    size = 1.5,
+    nudge_x = 2,
+    color = "black",
+    max.overlaps = 15
+  ) +
+  theme_ArchR() +
+  ylab("-log10(P-adj) Motif Enrichment") +
+  xlab("Rank Sorted TFs Enriched") +
+  scale_color_gradientn(colors = paletteContinuous(set = "comet"))
+
+# Save PDF
+plotPDF(
+  ggNonTe_lthsc2,
+  name = "Alcohol_vs_Control-LT-HSC2-Motifs-Enriched_nonte_peaks_only",
+  width = 7, height = 7,
+  ArchRProj = hscAgingTE4,
+  addDOC = FALSE
+)
+
+# ✅ Sanity check
+fdr_mat_nonte_lthsc2 <- assay(markers_peaks_nonte_masked_lthsc2, "FDR")
+all_te_masked_lthsc2 <- all(fdr_mat_nonte_lthsc2[is_te_lthsc2, ] == 1)
+any_nonTE_retained_lthsc2 <- any(fdr_mat_nonte_lthsc2[!is_te_lthsc2, ] < 1)
+cat("All TE peaks masked (FDR=1)?", all_te_masked_lthsc2, "\n")
+cat("Some non-TE peaks retained (FDR<1)?", any_nonTE_retained_lthsc2, "\n")
+
+```
+
+## Plot UpSet plot for showing intersection between TE and non-TE associated TF motifs
+From the motif enrichment analysis of TE and non TE peaks, we got several lists of motifs including with -log0Padj value. I wonder, whether certain motifs are enriched in both TE and non TE peaks, and which are that exclusively enriched in either TE or non TE.
+```{r}
+# Filter both dataframes by significance (threshold can be adjusted)
+te_motifs_hsc2 <- subset(enrich_motifs_te_hsc2_df, mlog10Padj >= 1)[, c("TF", "mlog10Padj")]
+te_motifs_hsc2$group <- "TE"
+
+nonte_motifs_hsc2 <- subset(enrich_motifs_nonte_lthsc2_df, mlog10Padj >= 1)[, c("TF", "mlog10Padj")]
+nonte_motifs_hsc2$group <- "nonTE"
+
+# Merge by TF names
+motif_combined_hsc2 <- merge(te_motifs_hsc2, nonte_motifs_hsc2, by = "TF", all = TRUE, suffixes = c("_TE", "_nonTE"))
+
+# Classify overlap category
+motif_combined_hsc2$category <- with(
+  motif_combined_hsc2,
+  ifelse(!is.na(mlog10Padj_TE) & !is.na(mlog10Padj_nonTE), "Both",
+         ifelse(!is.na(mlog10Padj_TE), "TE_only", "nonTE_only"))
+)
+
+# Prepare binary matrix for ComplexUpset
+motif_sets_hsc2 <- data.frame(
+  TF = motif_combined_hsc2$TF,
+  TE = !is.na(motif_combined_hsc2$mlog10Padj_TE),
+  nonTE = !is.na(motif_combined_hsc2$mlog10Padj_nonTE)
+)
+
+motif_sets_hsc2$mlog10Padj_TE <- motif_combined_hsc2$mlog10Padj_TE
+motif_sets_hsc2$mlog10Padj_nonTE <- motif_combined_hsc2$mlog10Padj_nonTE
+motif_sets_hsc2$mlog10Padj_sum <- rowSums(motif_sets_hsc2[, c("mlog10Padj_TE", "mlog10Padj_nonTE")], na.rm = TRUE)
+
+# Plot with ComplexUpset
+library(ComplexUpset)
+library(ggplot2)
+
+upsetplot_hsc2 <- ComplexUpset::upset(
+  motif_sets_hsc2,
+  intersect = c("TE", "nonTE"),
+  name = "Motif Set",
+  base_annotations = list(
+    'Number of TF motifs' = intersection_size()
+  )
+) + ggtitle("TF Motifs Overlap: TE vs nonTE Peaks (LT-HSC2)")
+
+print(upsetplot_hsc2)
+
+# Save plot
+ggsave("Alcohol_vs_Control-LT-HSC2-Motifs-UpSet_Plot.pdf", plot = upsetplot_hsc2, width = 7, height = 7)
+library(writexl)
+write_xlsx(motif_sets_hsc2, "motif_sets_lthsc2.xlsx")
+```
+## Top TF motif logo ploting
+```{r}
+## Plot motif logo
+
+library(ArchR)
+library(TFBSTools)
+library(ggseqlogo)
+
+# Convert PWMatrix to ProbMatrix
+PWMatrixToProbMatrix <- function(x){
+  if (!inherits(x, "PWMatrix")) stop("x must be a TFBSTools::PWMatrix object")
+  m <- exp(as(x, "matrix")) * bg(x) / sum(bg(x))
+  t(t(m) / colSums(m))
+}
+
+# Define your motif list
+# here I will plot top 5 motif in TE, non TE and overlap
+top5_TEmotifs_hsc2 <- motif_sets_hsc2 %>%
+  dplyr::filter(TE == TRUE & nonTE == FALSE) %>%
+  dplyr::arrange(desc(mlog10Padj_TE)) %>%
+  dplyr::slice_head(n = 5) %>%            # pull top 5 TE peaks associated motifs
+  dplyr::pull(TF)
+top5_TEmotifs_hsc2
+
+top5_nonTEmotifs_hsc2 <- motif_sets_hsc2 %>%
+  dplyr::filter(TE == FALSE & nonTE == TRUE) %>%
+  dplyr::arrange(desc(mlog10Padj_TE)) %>%
+  dplyr::slice_head(n = 5) %>%            # pull top 5 nonTE peaks associated motifs
+  dplyr::pull(TF)
+top5_nonTEmotifs_hsc2
+
+top5_bothTEandNonTE_hsc2 <- motif_sets_hsc2 %>%
+  dplyr::filter(TE == TRUE & nonTE == TRUE) %>%
+  dplyr::arrange(desc(mlog10Padj_TE)) %>%
+  dplyr::slice_head(n = 5) %>%            # pull top 5 nonTE peaks associated motifs
+  dplyr::pull(TF)
+top5_bothTEandNonTE_hsc2
+
+motif_list <- c(top5_TEmotifs_hsc2, top5_nonTEmotifs_hsc2, top5_bothTEandNonTE_hsc2)
+
+# Load motifs
+motif_pwms <- getPeakAnnotation(hscAgingTE4, "Motif")$motifs
+
+# Sanitize motif list
+valid_motifs <- motif_list[motif_list %in% names(motif_pwms)]
+invalid_motifs <- setdiff(motif_list, names(motif_pwms))
+if (length(invalid_motifs) > 0) warning("These motifs not found: ", paste(invalid_motifs, collapse = ", "))
+
+# Build PPM list
+ppm_list <- lapply(valid_motifs, function(tf) {
+  pwm <- motif_pwms[[tf]]
+  if (inherits(pwm, "PWMatrix")) {
+    PWMatrixToProbMatrix(pwm)
+  } else {
+    warning(sprintf("Motif %s is not a PWMatrix (class: %s)", tf, class(pwm)))
+    NULL
+  }
+})
+names(ppm_list) <- valid_motifs
+ppm_list <- ppm_list[!sapply(ppm_list, is.null)]  # remove NULLs
+
+motifslogo_hscAgingTE4 <- ggseqlogo(ppm_list, method = "bits", ncol = 1)
+
+ggsave("hsc2_OA_motifs_logo.pdf", plot = print(motifslogo_hscAgingTE4), width = 5, height = 20)
+
+```
+
+## Visualize plotBrowserTrack of TE peaks in LT-HSC2
+```{r}
+# example coordinates of TE of interest
+lthsc2_alcohol_all_peaks_gr<- getMarkers(markerTesthsc2_OA, cutOff = "FDR <= 0.05 & Log2FC >= 0.58", returnGR = TRUE)[c("LT_HSC2_Old alcohol")]
+
+lthsc2_alcohol_all_peaks<-lthsc2_alcohol_all_peaks_gr$`LT_HSC2_Old alcohol` # all significant peaks in lthsc calculated from getFeatureMarkers with above threshold
+all_te_peaks<-lthsc2_tes_alcohol # all significant TE peaks
+LINE_te_peaks<- subset(lthsc2_tes_alcohol, name == "LINE")
+SINE_te_peaks<- subset(lthsc2_tes_alcohol, name == "SINE")
+LTR_te_peaks<- subset(lthsc2_tes_alcohol, name == "LTR")
+DNA_te_peaks<- subset(lthsc2_tes_alcohol, name == "DNA")
+Satellite_te_peaks<- subset(lthsc2_tes_alcohol, name == "Satellite")
+
+lthsc2_alcohol_peaks_list<- list(
+  all_peaks = lthsc2_alcohol_all_peaks,
+  all_te_peaks = all_te_peaks,
+  LINE_te_peaks = LINE_te_peaks,
+  SINE_te_peaks = SINE_te_peaks,
+  LTR_te_peaks = LTR_te_peaks,
+  DNA_te_peaks = DNA_te_peaks,
+  Satellite_te_peaks = Satellite_te_peaks
+)
+
+gene_anno <- getGeneAnnotation(hscAgingTE4)
+selected_gene_region <- gene_anno$genes[which(gene_anno$genes$symbol == "Cebpa")]
+region_gr <- resize(selected_gene_region, width(selected_gene_region) + 50000, fix = "center")
+#selected_gene_region <- GRanges("chr5", IRanges(75827907, 75829907))
+#region_gr <- resize(selected_gene_region, width(selected_gene_region) + 50000, fix = "center")
+
+groupcells<-c("LT_HSC1_Old alcohol", "LT_HSC1_Old control", "LT_HSC2_Old alcohol", "LT_HSC2_Old control") # to plot LT_HSC2 OA and OC
+
+groupcells<-c("LT_HSC2_Old alcohol", "LT_HSC2_Old control") # to plot LT_HSC2 OA and OC
+
+browser_track <- plotBrowserTrack(
+  ArchRProj = hscAgingTE4,
+  groupBy = "ClusterCondition2",
+  region = region_gr,
+  features = lthsc2_alcohol_peaks_list,
+  useGroups = groupcells  
+  #borderWidth = 0.5
+  #ylim = 0.5
+)
+grid::grid.newpage()
+#grid::grid.draw(browser_track)
+grid::grid.draw(browser_track[[1]])
+
+
+plotPDF(browser_track, name = "LT_HSC2_CEBPA_peaks_overlap_plotTrack", width = 10, height = 8, ArchRProj = hscAgingTE4, addDOC = FALSE)
+```
+
+
+## Visualize plotBrowserTrack of TE peaks in LT-HSC1 and LT-HSC2
+```{r}
+# example coordinates of TE of interest
+lthsc1_alcohol_all_peaks_gr<- getMarkers(markerTesthsc1_OA, cutOff = "FDR <= 0.05 & Log2FC >= 0.58", returnGR = TRUE)[c("LT_HSC1_Old alcohol")]
+
+lthsc1_alcohol_all_peaks<-lthsc1_alcohol_all_peaks_gr$`LT_HSC1_Old alcohol` # all significant peaks in lthsc calculated from getFeatureMarkers with above threshold
+hsc1_all_te_peaks<-lthsc1_tes_alcohol # all significant TE peaks
+hsc1_LINE_te_peaks<- subset(lthsc1_tes_alcohol, name == "LINE")
+hsc1_SINE_te_peaks<- subset(lthsc1_tes_alcohol, name == "SINE")
+hsc1_LTR_te_peaks<- subset(lthsc1_tes_alcohol, name == "LTR")
+hsc1_DNA_te_peaks<- subset(lthsc1_tes_alcohol, name == "DNA")
+hsc1_Satellite_te_peaks<- subset(lthsc1_tes_alcohol, name == "Satellite")
+
+
+# example coordinates of TE of interest
+lthsc2_alcohol_all_peaks_gr<- getMarkers(markerTesthsc2_OA, cutOff = "FDR <= 0.05 & Log2FC >= 0.58", returnGR = TRUE)[c("LT_HSC2_Old alcohol")]
+
+lthsc2_alcohol_all_peaks<-lthsc2_alcohol_all_peaks_gr$`LT_HSC2_Old alcohol` # all significant peaks in lthsc calculated from getFeatureMarkers with above threshold
+hsc2_all_te_peaks<-lthsc2_tes_alcohol # all significant TE peaks
+hsc2_LINE_te_peaks<- subset(lthsc2_tes_alcohol, name == "LINE")
+hsc2_SINE_te_peaks<- subset(lthsc2_tes_alcohol, name == "SINE")
+hsc2_LTR_te_peaks<- subset(lthsc2_tes_alcohol, name == "LTR")
+hsc2_DNA_te_peaks<- subset(lthsc2_tes_alcohol, name == "DNA")
+hsc2_Satellite_te_peaks<- subset(lthsc2_tes_alcohol, name == "Satellite")
+
+hsc1and2_peak_lists<- list(
+  hsc1_all_peaks = lthsc1_alcohol_all_peaks,
+  hsc1_all_te_peaks = hsc1_all_te_peaks,
+  hsc1_LINE_te_peaks = hsc1_LINE_te_peaks,
+  hsc1_SINE_te_peaks = hsc1_SINE_te_peaks,
+  hsc1_LTR_te_peaks = hsc1_LTR_te_peaks,
+  hsc1_DNA_te_peaks = hsc1_DNA_te_peaks,
+  hsc1_Satellite_te_peaks = hsc1_Satellite_te_peaks, 
+  hsc2_all_peaks = lthsc2_alcohol_all_peaks,
+  hsc2_all_te_peaks = hsc2_all_te_peaks,
+  hsc2_LINE_te_peaks = hsc2_LINE_te_peaks,
+  hsc2_SINE_te_peaks = hsc2_SINE_te_peaks,
+  hsc2_LTR_te_peaks = hsc2_LTR_te_peaks,
+  hsc2_DNA_te_peaks = hsc2_DNA_te_peaks,
+  hsc2_Satellite_te_peaks = hsc2_Satellite_te_peaks
+)
+
+gene_anno <- getGeneAnnotation(hscAgingTE4)
+#selected_gene_region <- gene_anno$genes[which(gene_anno$genes$symbol == "Cebpa")]
+#region_gr <- resize(selected_gene_region, width(selected_gene_region) + 50000, fix = "center")
+
+selected_gene_region <- gene_anno$genes[which(gene_anno$genes$symbol == "Klf2")]
+region_gr <- resize(selected_gene_region, width(selected_gene_region) + 80000, fix = "center")
+#selected_gene_region <- GRanges("chr5", IRanges(75827907, 75829907))
+
+#selected_gene_region <- GRanges("chr1", IRanges(121115164, 156218044))
+#region_gr <- resize(selected_gene_region, width(selected_gene_region) + 10000, fix = "center")
+
+groupcells<-c("LT_HSC1_Old alcohol", "LT_HSC1_Old control", "LT_HSC2_Old alcohol", "LT_HSC2_Old control") # to plot LT_HSC2 OA and OC
+
+browser_track <- plotBrowserTrack(
+  ArchRProj = hscAgingTE4,
+  groupBy = "ClusterCondition2",
+  region = region_gr,
+  features = hsc1and2_peak_lists,
+  useGroups = groupcells  
+  #borderWidth = 0.5
+  #ylim = 0.5
+)
+grid::grid.newpage()
+#grid::grid.draw(browser_track)
+grid::grid.draw(browser_track[[1]])
+
+
+plotPDF(browser_track, name = "LT_HSC1and2_Tdrd5_peaks_overlap_plotTrack", width = 10, height = 10, ArchRProj = hscAgingTE4, addDOC = FALSE)
+```
+
+
+## Visualize plotBrowserTrack of TE peaks ALC and CTRL in LT-HSC1 and LT-HSC2
+```{r}
+#=====TE peaks from alcohol and control=====#
+hsc1_te_peaks_alc<-lthsc1_tes_alcohol # all significant TE peaks alcohol
+hsc1_te_peaks_ctrl<-lthsc1_tes_control # all significant TE peaks control
+hsc2_te_peaks_alc<-lthsc2_tes_alcohol # all significant TE peaks alcohol
+hsc2_te_peaks_ctrl<-lthsc2_tes_control # all significant TE peaks control
+
+hsc1and2_TE_peaks<- list(
+  hsc1_te_peaks_alc = hsc1_te_peaks_alc,
+  hsc1_te_peaks_ctrl = hsc1_te_peaks_ctrl,
+  hsc2_te_peaks_alc = hsc2_te_peaks_alc,
+  hsc2_te_peaks_ctrl = hsc2_te_peaks_ctrl
+)
+
+gene_anno <- getGeneAnnotation(hscAgingTE4)
+#selected_gene_region <- gene_anno$genes[which(gene_anno$genes$symbol == "Cebpa")]
+#region_gr <- resize(selected_gene_region, width(selected_gene_region) + 50000, fix = "center")
+
+selected_gene_region <- gene_anno$genes[which(gene_anno$genes$symbol == "Tdrd5")]
+region_gr <- resize(selected_gene_region, width(selected_gene_region) + 90000, fix = "center")
+#selected_gene_region <- GRanges("chr5", IRanges(75827907, 75829907))
+
+#selected_gene_region <- GRanges("chr10", IRanges(120219702, 120219915))
+#region_gr <- resize(selected_gene_region, width(selected_gene_region) + 20000, fix = "center")
+
+groupcells<-c("LT_HSC1_Old alcohol", "LT_HSC1_Old control", "LT_HSC2_Old alcohol", "LT_HSC2_Old control") # to plot LT_HSC2 OA and OC
+
+browser_track_TE <- plotBrowserTrack(
+  ArchRProj = hscAgingTE4,
+  groupBy = "ClusterCondition2",
+  region = region_gr,
+  features = hsc1and2_TE_peaks,
+  useGroups = groupcells  
+  #borderWidth = 0.5
+  #ylim = 0.5
+)
+grid::grid.newpage()
+#grid::grid.draw(browser_track)
+grid::grid.draw(browser_track[[1]])
+
+
+plotPDF(browser_track_TE, name = "LT_HSC1and2_Tdrd5_peaks_overlap_plotTrack", width = 10, height = 10, ArchRProj = hscAgingTE4, addDOC = FALSE)
+```
+
+## Differential gene accesibility analysis
+```{r}
+## Differential accessibility analysis of genes for LT_HSC2
+DAgeneshsc2 <- getMarkerFeatures(
+  ArchRProj = hscAgingTE4,
+  useMatrix = "GeneScoreMatrix",
+  groupBy = "ClusterCondition2",
+  testMethod = "binomial",
+  bias = c("TSSEnrichment", "log10(nFrags)"),
+  useGroups = "LT_HSC2_Old alcohol",
+  bgdGroups = "LT_HSC2_Old control",
+  binarize = TRUE
+)
+
+# MA plot
+DAgeneshsc2MA <- plotMarkers(
+  seMarker = DAgeneshsc2,
+  name = "LT_HSC2_Old alcohol",
+  cutOff = "FDR <= 0.05 & abs(Log2FC) >= 0.58",
+  plotAs = "MA"
+)
+DAgeneshsc2MA
+
+# Get marker genes
+DAgeneshsc2List <- getMarkers(
+  DAgeneshsc2,
+  cutOff = "FDR <= 0.05 & Log2FC >= 0.58",
+  returnGR = FALSE
+)
+DAgeneshsc2List
+
+# Convert to dataframe and save as Excel
+DAgeneshsc2List_df <- DAgeneshsc2List$`LT_HSC2_Old alcohol` %>% as.data.frame()
+
+library(writexl)
+write_xlsx(DAgeneshsc2List_df, "DAgenes_lthsc2.xlsx")
+
+```
+## Footprinting motif analysis
+```{r}
+groupcomparison<-c("LT_HSC2_Old alcohol", "LT_HSC2_Old control")
+motif_position<-getPositions(hscAgingTE4)
+seFoot_hsc2 <- getFootprints(
+  ArchRProj = hscAgingTE4, 
+  positions = motif_position, 
+  groupBy = "ClusterCondition2",
+  useGroups = groupcomparison
+)
+plotFootprints(
+  seFoot = seFoot_hsc2,
+  ArchRProj = hscAgingTE4, 
+  normMethod = "Subtract",
+  plotName = "Footprints-Subtract-Bias-lthsc2_allmotifs",
+  addDOC = FALSE,
+  smoothWindow = 5
+)
+```
+
+```{r}
+# Function to analyze a specific motif for both Old alcohol and Old control
+analyze_motif_both_conditions <- function(motif_name, summarized_experiment) {
+  
+  # Extract data for Old alcohol condition
+  footprint_signal_lthsc2_old_alcohol <- summarized_experiment[, grep("Old alcohol", colnames(summarized_experiment))]
+  
+  # Extract data for Old control condition
+  footprint_signal_lthsc2_old_control <- summarized_experiment[, grep("Old control", colnames(summarized_experiment))]
+  
+  # Extract all assays for the Old alcohol and Old control replicates
+  footprint_signals_all_old_alcohol <- assays(footprint_signal_lthsc2_old_alcohol)
+  footprint_signals_all_old_control <- assays(footprint_signal_lthsc2_old_control)
+  
+  # Check if the motif name exists in both assays
+  if (!(motif_name %in% names(footprint_signals_all_old_alcohol)) || !(motif_name %in% names(footprint_signals_all_old_control))) {
+    stop(paste("Motif", motif_name, "not found in one or both conditions!"))
+  }
+  
+  # Extract the specified motif's assay for both conditions
+  motif_assay_old_alcohol <- footprint_signals_all_old_alcohol[[motif_name]]
+  motif_assay_old_control <- footprint_signals_all_old_control[[motif_name]]
+  
+  # Define center and flank regions (adjust based on your data's length)
+  center_region <- 400:600
+  flank_region1 <- 100:400
+  flank_region2 <- 600:900
+  
+  # Subset the data for the center and flanks for both conditions
+  center_signals_alcohol <- motif_assay_old_alcohol[center_region, ]
+  flank_signals_alcohol <- cbind(motif_assay_old_alcohol[flank_region1, ], motif_assay_old_alcohol[flank_region2, ])
+  
+  center_signals_control <- motif_assay_old_control[center_region, ]
+  flank_signals_control <- cbind(motif_assay_old_control[flank_region1, ], motif_assay_old_control[flank_region2, ])
+  
+  # Calculate mean for the center and flank regions for both conditions
+  mean_center_alcohol <- rowMeans(center_signals_alcohol)
+  mean_flank_alcohol <- rowMeans(flank_signals_alcohol)
+  
+  mean_center_control <- rowMeans(center_signals_control)
+  mean_flank_control <- rowMeans(flank_signals_control)
+  
+  # Calculate footprint depth (FD) for both conditions
+  FD_old_alcohol <- mean_flank_alcohol - mean_center_alcohol
+  FD_old_control <- mean_flank_control - mean_center_control
+  
+  # Combine the FD values into a single vector for plotting
+  FD_combined <- c(FD_old_alcohol, FD_old_control)
+  
+  # Create a vector with condition labels ("Old Alcohol" and "Old Control") for each FD value
+  conditions <- c(rep("Old Alcohol", length(FD_old_alcohol)), rep("Old Control", length(FD_old_control)))
+  
+  # Plot combined histogram for both Old alcohol and Old control
+  hist(FD_combined, 
+       main=paste("Footprint Depth Distribution (", motif_name, ")", sep=""), 
+       xlab="Footprint Depth (FD)", 
+       col=rgb(0, 0, 1, 0.5),  # Blue for Old alcohol
+       breaks=30,              # Number of bins
+       border="white",         # White border for the bins
+       xlim=c(min(FD_combined), max(FD_combined)))  # Set x-axis limits
+  
+  # Add legend for the histogram
+  legend("topright", legend=c("Old Alcohol", "Old Control"), 
+         fill=c(rgb(0, 0, 1, 0.5), rgb(0, 1, 0, 0.5)))
+  
+  # Plot combined boxplot for both Old alcohol and Old control
+  boxplot(FD_combined ~ conditions, 
+          main=paste("Footprint Depth Across Conditions (", motif_name, ")", sep=""), 
+          ylab="Footprint Depth (FD)", 
+          col=c("orange", "grey"), 
+          horizontal=TRUE,       # Horizontal boxplot for better readability
+          notch=TRUE,            # Add notches to indicate confidence intervals for the median
+          outline=FALSE)         # Hide outliers in the boxplot for clarity
+  
+  # Add mean lines to the boxplot
+  abline(h=mean(FD_old_alcohol), col="blue", lty=1)  # Blue solid line for Old Alcohol mean
+  abline(h=mean(FD_old_control), col="green", lty=1)  # Green solid line for Old Control mean
+  
+  # Add mean values as text
+  text(mean(FD_old_alcohol), 1.2, 
+       labels=paste("Mean (Old Alcohol):", round(mean(FD_old_alcohol), 2)), col="black", pos=4)
+  text(mean(FD_old_control), 2.2, 
+       labels=paste("Mean (Old Control):", round(mean(FD_old_control), 2)), col="black", pos=4)
+}
+
+# Example usage for "Old alcohol" and "Old control"
+motifs <- c("Foxl1_")
+markerMotifshsc2 <- unlist(lapply(motifs, function(x) grep(x, names(motif_position_hsc2), value = TRUE)))
+markerMotifshsc2
+
+# Example usage for motif analysis
+analyze_motif_both_conditions(markerMotifshsc2, seFoot_hsc2)
+```
+
+
+
+#14 Extract BigWig fles
+```{r}
+# Export normalized coverage bigWigs for each cluster
+coverageFiles <- getGroupBW(ArchRProj = hscAgingTE4, normMethod = "ReadsInTSS", tileSize = 20, groupBy = "ClusterCondition2")
+```
+
+## Export peak information into BED file for IGV visualization
+```{r}
+library(rtracklayer)
+# lthsc1 peak
+mcols(lthsc1_alcohol_all_peaks)$name <- paste0("peak", seq_along(lthsc1_alcohol_all_peaks))
+mcols(lthsc1_alcohol_all_peaks)$score <- mcols(lthsc1_alcohol_all_peaks)$Log2FC
+export.bed(lthsc1_alcohol_all_peaks, "lthsc1_alcohol_peaks_extended.bed")
+
+mcols(hsc1_all_te_peaks)$name <- paste0("peak", seq_along(hsc1_all_te_peaks))
+mcols(hsc1_all_te_peaks)$score <- mcols(hsc1_all_te_peaks)$Log2FC
+export.bed(hsc1_all_te_peaks, "hsc1_all_te_peaks_extended.bed")
+
+
+# lthsc2 peaks
+mcols(lthsc2_alcohol_all_peaks)$name <- paste0("peak", seq_along(lthsc2_alcohol_all_peaks))
+mcols(lthsc2_alcohol_all_peaks)$score <- mcols(lthsc2_alcohol_all_peaks)$Log2FC
+export.bed(lthsc2_alcohol_all_peaks, "lthsc2_alcohol_peaks_extended.bed")
+
+# Add names and scores for lthsc2 TE peaks
+mcols(hsc2_all_te_peaks)$name <- paste0("peak", seq_along(hsc2_all_te_peaks))
+mcols(hsc2_all_te_peaks)$score <- mcols(hsc2_all_te_peaks)$Log2FC
+export.bed(hsc2_all_te_peaks, "lthsc2_all_te_peaks_extended.bed")
+
+```
+
+#15 ATAC peaks For Li Luo to do GSEA analysis 
+this section was done on Dec 16th 2025
+## Save ATACpeak sets in text files
+this one generated list of ATAC-seq peaks based on FDR =< 0.05 cutoff
+```{r}
+write_xlsx(as.data.frame(lthsc1_alcohol_peaks), path = "LT-HSC1_alcohol_peaks.xlsx", col_names = TRUE, format_headers = TRUE)
+
+write_xlsx(as.data.frame(lthsc1_control_peaks), path = "LT-HSC1_control_peaks.xlsx", col_names = TRUE, format_headers = TRUE)
+
+write_xlsx(as.data.frame(lthsc2_alcohol_peaks), path = "LT-HSC2_alcohol_peaks.xlsx", col_names = TRUE, format_headers = TRUE)
+
+write_xlsx(as.data.frame(lthsc2_control_peaks), path = "LT-HSC2_control_peaks.xlsx", col_names = TRUE, format_headers = TRUE)
+```
+
+##Extract new peak sets from LT-HSC1 without cutoffs
+```{r}
+hsc1_markerListOA_noCutOff <- getMarkers(markerTesthsc1_OA, cutOff = "FDR <=1 & Log2FC >= 0", returnGR = TRUE)
+
+hsc1_markerListOC_noCutOff <- getMarkers(markerTesthsc1_OC, cutOff = "FDR <= 1 & Log2FC >= 0", returnGR = TRUE)
+
+peaks_hsc1_OA_nocutoff<-hsc1_markerListOA_noCutOff$`LT_HSC1_Old alcohol`
+peaks_hsc1_OC_nocutoff<-hsc1_markerListOC_noCutOff$`LT_HSC1_Old control`
+
+write_xlsx(as.data.frame(peaks_hsc1_OA_nocutoff), path = "LT-HSC1_alcohol_peaks_noCutOff.xlsx", col_names = TRUE, format_headers = TRUE)
+
+write_xlsx(as.data.frame(peaks_hsc1_OC_nocutoff), path = "LT-HSC1_control_peaks_noCutOff.xlsx", col_names = TRUE, format_headers = TRUE)
+```
+
+##Extract new peak sets from LT-HSC2 without cutoffs
+```{r}
+hsc2_markerListOA_noCutOff<- getMarkers(markerTesthsc2_OA, cutOff = "FDR <= 1 & Log2FC >= 0", returnGR = TRUE)
+hsc2_markerListOC_noCutOff <- getMarkers(markerTesthsc2_OC, cutOff = "FDR <= 1 & Log2FC >= 0", returnGR = TRUE)
+
+peaks_hsc2_OA_nocutoff<-hsc2_markerListOA_noCutOff$`LT_HSC2_Old alcohol`
+peaks_hsc2_OC_nocutoff<-hsc2_markerListOC_noCutOff $`LT_HSC2_Old control`
+
+write_xlsx(as.data.frame(peaks_hsc2_OA_nocutoff), path = "LT-HSC2_alcohol_peaks_noCutOff.xlsx", col_names = TRUE, format_headers = TRUE)
+
+write_xlsx(as.data.frame(peaks_hsc2_OC_nocutoff), path = "LT-HSC2_control_peaks_noCutOff.xlsx", col_names = TRUE, format_headers = TRUE)
+```
+
+#16 ORA analysis in LTHSC1 peaks (using Approach 1)
+This part was done in Dec 2025
+## preparation of genesets
+```{r}
+library(msigdbr)
+msigdbr_species()
+library(writexl)
+
+# get the msigdb genesets 
+
+#get hallmark genesets ortologs for mouse
+hallmark_gene_sets = msigdbr(species = "mouse", 
+                             category = "H")
+
+# convert gene ID in the hallmark genesets into Entrez ID
+hallmark_gene_sets = split(hallmark_gene_sets$entrez_gene, hallmark_gene_sets$gs_name)
+hallmark_gene_sets = lapply(hallmark_gene_sets, as.character)  # just to make sure gene IDs are all in character.
+hallmark_gene_sets[1:2]
+
+```
+
+## Extracting peaks based on FDR (all + and - log2FC included) and convert it into genes association
+```{r}
+# Extract significant peaks
+hsc1_peaks_selected_byFDR <- getMarkers(markerTesthsc1_OA, cutOff = "FDR <= 0.05", returnGR = TRUE)
+lthsc1_alcohol_peaks_byFDR<- hsc1_peaks_selected_byFDR$`LT_HSC1_Old alcohol`
+
+# running rGREAT for alcohol HSC1 all peaks
+great_lthsc1_alc<-great(lthsc1_alcohol_peaks_byFDR, gene_sets = hallmark_gene_sets, "mm10")
+
+# get total genes associated-peaks
+hsc1_alc_genes_all<-getRegionGeneAssociations(great_lthsc1_alc)
+
+# treat the duplicate genes by doing 
+#1. Peak → gene expansion (duplicate peaks across genes)
+#2. Gene-level collapsing (one score per gene)
+hsc1_alc_genes_all<-as.data.frame(hsc1_alc_genes_all)
+expanded_hsc1_alc_genes_all <- hsc1_alc_genes_all |>
+  tidyr::unnest(c(annotated_genes, dist_to_TSS))
+
+#write_xlsx(as.data.frame(expanded_hsc1_alc_genes_all), path = "LT-HSC1_alcohol_gene_peaks_FDR0.05.xlsx", col_names = TRUE, format_headers = TRUE)
+
+```
+
+## Calculating ORA Hallmark for open peaks in LT-HSC1 alcohol
+```{r}
+library(clusterProfiler)
+library(org.Mm.eg.db)
+library(ReactomePA)
+library(msigdbr)
+library(dplyr)
+library(tidyr)
+library(writexl)
+library(ggplot2)
+library(enrichplot)
+
+open_hsc1_alc_genes<-expanded_hsc1_alc_genes_all |>
+  dplyr::filter(Log2FC >= 0.58)
+
+write_xlsx(as.data.frame(open_hsc1_alc_genes), path = "open_lthsc1_alc_genes.xlsx", col_names = TRUE, format_headers = TRUE)
+
+open_hsc1_alc_genes_unique<-open_hsc1_alc_genes$annotated_genes # get vector list of unique genes
+
+#2 Map gene ID to Entrez ID
+library(clusterProfiler)
+library(org.Mm.eg.db)
+
+open_hsc1_alc_genes_unique_entrez <- bitr(
+  open_hsc1_alc_genes_unique,
+  fromType = "SYMBOL",
+  toType   = "ENTREZID",
+  OrgDb    = org.Mm.eg.db
+)
+
+#3 sanity check
+mapping_rate <- nrow(open_hsc1_alc_genes_unique_entrez) / length(open_hsc1_alc_genes_unique)
+
+mapping_rate
+
+library(msigdbr)
+
+hallmark_df <- msigdbr(
+  species = "Mus musculus",
+  category = "H"
+)
+
+# IMPORTANT: two-column data.frame
+hallmark_term2gene <- hallmark_df[, c("gs_name", "entrez_gene")]
+
+head(hallmark_term2gene)
+
+hallmark_open_hsc1_alc_peaks<- enricher(
+  gene      = open_hsc1_alc_genes_unique_entrez$ENTREZID,
+  universe  = bg_entrez$ENTREZID,
+  TERM2GENE = hallmark_term2gene,
+  pAdjustMethod = "BH",
+  qvalueCutoff  = 0.05,
+  minGSSize     = 10,
+  maxGSSize     = 500
+)
+
+hallmark_res_open_hsc1_alc_peaks <- as.data.frame(hallmark_open_hsc1_alc_peaks)
+head(hallmark_res_open_hsc1_alc_peaks)
+
+library(enrichplot)
+
+dotplot_lthsc1_open<-dotplot(hallmark_open_hsc1_alc_peaks, showCategory = 20) +
+  ggtitle("LT-HSC1 Alc – Open")
+
+barplot_lthsc1_open<-barplot(hallmark_open_hsc1_alc_peaks, showCategory = 20) +
+  ggtitle("LT-HSC1 Alc – Open")
+
+ggsave("dotplot_lthsc1_ORA_open_alc_peaks.pdf", plot = dotplot_lthsc1_open, width = 7, height = 7)
+ggsave("barplot_lthsc1_ORA_open_alc_peaks.pdf", plot = barplot_lthsc1_open, width = 7, height = 7)
+```
+
+## Calculating ORA Hallmark for closed peaks in LT-HSC1 alcohol
+```{r}
+## 1. Select closed peaks (direction flipped)
+closed_hsc1_alc_genes <- expanded_hsc1_alc_genes_all |>
+  dplyr::filter(Log2FC <= -0.58)
+write_xlsx(as.data.frame(closed_hsc1_alc_genes), path = "closed_lthsc1_alc_genes.xlsx", col_names = TRUE, format_headers = TRUE)
+
+closed_hsc1_alc_genes_unique <- closed_hsc1_alc_genes$annotated_genes
+
+## 2. Map SYMBOL → ENTREZ
+closed_hsc1_alc_genes_unique_entrez <- bitr(
+  closed_hsc1_alc_genes_unique,
+  fromType = "SYMBOL",
+  toType   = "ENTREZID",
+  OrgDb    = org.Mm.eg.db
+)
+
+## 3. Sanity check (compare to open!)
+closed_mapping_rate <-
+  nrow(closed_hsc1_alc_genes_unique_entrez) /
+  length(closed_hsc1_alc_genes_unique)
+
+closed_mapping_rate
+
+##4
+hallmark_closed_hsc1_alc_peaks <- enricher(
+  gene      = closed_hsc1_alc_genes_unique_entrez$ENTREZID,
+  universe  = bg_entrez$ENTREZID,   # MUST be identical
+  TERM2GENE = hallmark_term2gene,
+  pAdjustMethod = "BH",
+  qvalueCutoff  = 0.05,
+  minGSSize     = 10,
+  maxGSSize     = 500
+)
+
+hallmark_res_closed_hsc1_alc_peaks <-
+  as.data.frame(hallmark_closed_hsc1_alc_peaks)
+
+head(hallmark_res_closed_hsc1_alc_peaks)
+
+dotplot_lthsc1_closed<-dotplot(hallmark_closed_hsc1_alc_peaks, showCategory = 20) +
+  ggtitle("LT-HSC1 Alc – Closed")
+
+barplot_lthsc1_closed<-barplot(hallmark_closed_hsc1_alc_peaks, showCategory = 20) +
+  ggtitle("LT-HSC1 Alc – Closed")
+
+ggsave("dotplot_lthsc1_ORA_closed_alc_peaks.pdf", plot = dotplot_lthsc1_closed, width = 7, height = 7)
+ggsave("barplot_lthsc1_ORA_closed_alc_peaks.pdf", plot = barplot_lthsc1_closed, width = 7, height = 7)
+```
+
+since we saw some Hallmark pathways present in both open and closed chromatin, I was wondering whether genes constituting that pathway in ORA of open and closed peaks are actually the same.
+## Assess the overlap of genes from pathways found in open and closed
+```{r}
+open_nfkb_genes <- hallmark_res_open_hsc1_alc_peaks |>
+  dplyr::filter(ID == "HALLMARK_TNFA_SIGNALING_VIA_NFKB") |>
+  tidyr::separate_rows(geneID, sep = "/") |>
+  dplyr::pull(geneID)
+open_nfkb_genes
+
+closed_nfkb_genes <- hallmark_res_closed_hsc1_alc_peaks |>
+  dplyr::filter(ID == "HALLMARK_TNFA_SIGNALING_VIA_NFKB") |>
+  tidyr::separate_rows(geneID, sep = "/") |>
+  dplyr::pull(geneID)
+closed_nfkb_genes
+
+length(intersect(open_nfkb_genes, closed_nfkb_genes))
+intersect(open_nfkb_genes, closed_nfkb_genes)
+
+```
+
+Since 31 genes are shared in open and closed peaks (66% of open peaks-associated TNF-NfkB target genes), I was wondering whether the same genes have distinct locations of open and closed peaks in alcohol. If yes, that might hint complexity in the regulatory regions usage that drive the same gene expression. 
+## Assess if different open and closed peaks associated with genes are at the same regions
+```{r}
+library(clusterProfiler)
+library(org.Mm.eg.db)
+
+# Suppose your intersecting genes are in Entrez ID format
+intersect_entrez <- intersect(open_nfkb_genes, closed_nfkb_genes)
+
+intersect_symbols <- bitr(
+  intersect_entrez,
+  fromType = "ENTREZID",
+  toType   = "SYMBOL",
+  OrgDb    = org.Mm.eg.db
+)
+
+# vector of gene symbols
+intersect_symbols <- intersect_symbols$SYMBOL
+
+open_peaks_nfkb <- expanded_hsc1_alc_genes_all |>
+  dplyr::filter(annotated_genes %in% intersect_symbols,
+                Log2FC >= 0.58)
+
+closed_peaks_nfkb <- expanded_hsc1_alc_genes_all |>
+  dplyr::filter(annotated_genes %in% intersect_symbols,
+                Log2FC <= -0.58)
+
+library(GenomicRanges)
+library(ChIPseeker)
+library(TxDb.Mmusculus.UCSC.mm10.knownGene)
+
+# Convert your open peaks to GRanges
+open_gr <- GRanges(
+  seqnames = open_peaks_nfkb$seqnames,
+  ranges = IRanges(start = open_peaks_nfkb$start, end = open_peaks_nfkb$end),
+  strand = open_peaks_nfkb$strand
+)
+
+closed_gr <- GRanges(
+  seqnames = closed_peaks_nfkb$seqnames,
+  ranges = IRanges(start = closed_peaks_nfkb$start, end = closed_peaks_nfkb$end),
+  strand = closed_peaks_nfkb$strand
+)
+
+# Annotate peaks
+txdb <- TxDb.Mmusculus.UCSC.mm10.knownGene
+
+open_anno <- annotatePeak(open_gr, TxDb = txdb, tssRegion = c(-2000, 2000), verbose = FALSE)
+closed_anno <- annotatePeak(closed_gr, TxDb = txdb, tssRegion = c(-2000, 2000), verbose = FALSE)
+
+# Convert annotation to data.frame
+open_peaks_nfkb$peak_annotation <- as.data.frame(open_anno)$annotation
+closed_peaks_nfkb$peak_annotation <- as.data.frame(closed_anno)$annotation
+
+
+table(open_peaks_nfkb$peak_annotation)
+table(closed_peaks_nfkb$peak_annotation)
+
+```
+Now, recalling my previous analysis results showing that TE peaks are more open in distal intergenic and intronic but more closed in the promoter and exonic regions, I was wondering whether there are more overlaps of alcohol TE peaks with open peaks in the some TE peaks found in alcohol overlaps with the open peaks in the shared TNF-NfkB target genes but not in the closed peaks
+
+## Investigate if TE peaks are disproportionately found in the alcohol open and closed peaks on the TNF-NfkB target genes
+```{r}
+library(GenomicRanges)
+library(dplyr)
+library(ggplot2)
+
+# -------------------------------
+# 1. Convert NFκB peaks to GRanges
+# -------------------------------
+open_nfkb_gr <- GRanges(
+  seqnames=open_peaks_nfkb$seqnames,
+  ranges=IRanges(start=open_peaks_nfkb$start, end=open_peaks_nfkb$end),
+  strand=open_peaks_nfkb$strand,
+  gene=open_peaks_nfkb$annotated_genes,
+  peak_annotation=open_peaks_nfkb$peak_annotation
+)
+
+closed_nfkb_gr <- GRanges(
+  seqnames=closed_peaks_nfkb$seqnames,
+  ranges=IRanges(start=closed_peaks_nfkb$start, end=closed_peaks_nfkb$end),
+  strand=closed_peaks_nfkb$strand,
+  gene=closed_peaks_nfkb$annotated_genes,
+  peak_annotation=closed_peaks_nfkb$peak_annotation
+)
+
+# -------------------------------
+# 2. Annotate TE overlap
+# -------------------------------
+
+# Open NFκB peaks -> overlap with alcohol TE peaks
+open_TE_hits <- findOverlaps(open_nfkb_gr, lthsc1_tes_alcohol)
+open_peaks_nfkb$overlaps_TE <- FALSE
+open_peaks_nfkb$TE_family <- NA
+open_peaks_nfkb$overlaps_TE[queryHits(open_TE_hits)] <- TRUE
+open_peaks_nfkb$TE_family[queryHits(open_TE_hits)] <- lthsc1_tes_alcohol$family[subjectHits(open_TE_hits)]
+
+# Closed NFκB peaks -> overlap with control TE peaks
+closed_TE_hits <- findOverlaps(closed_nfkb_gr, lthsc1_tes_control)
+closed_peaks_nfkb$overlaps_TE <- FALSE
+closed_peaks_nfkb$TE_family <- NA
+closed_peaks_nfkb$overlaps_TE[queryHits(closed_TE_hits)] <- TRUE
+closed_peaks_nfkb$TE_family[queryHits(closed_TE_hits)] <- lthsc1_tes_control$family[subjectHits(closed_TE_hits)]
+
+# -------------------------------
+# 3. Combine open and closed peaks
+# -------------------------------
+peak_summary <- bind_rows(
+  open_peaks_nfkb %>% mutate(state="open_alc"),
+  closed_peaks_nfkb %>% mutate(state="closed_alc")
+) %>%
+  group_by(annotated_genes, peak_annotation, overlaps_TE, TE_family, state) %>%
+  tally() %>%
+  ungroup()
+
+# -------------------------------
+# 4. Stacked bar plot per gene
+# -------------------------------
+hsc1_shared_open_closed_nfkb_target_Genes_TE<-ggplot(peak_summary, aes(x=annotated_genes, y=n, fill=interaction(state, overlaps_TE))) +
+  geom_bar(stat="identity", position="stack") +
+  facet_wrap(~peak_annotation, scales="free_y") +
+  theme_bw() +
+  labs(y="Number of peaks", fill="State & TE overlap") +
+  theme(axis.text.x=element_text(angle=45, hjust=1))
+
+ggsave(
+  filename = "NFkB_peak_fragmentation.pdf",
+  plot = hsc1_shared_open_closed_nfkb_target_Genes_TE,
+  width = 18, height = 10, dpi = 300,
+  device = "pdf"
+)
+
+# -------------------------------
+# 5. TE family breakdown
+# -------------------------------
+TE_family_summary <- peak_summary %>%
+  filter(overlaps_TE == TRUE) %>%
+  group_by(TE_family, state) %>%
+  tally() %>%
+  arrange(state, desc(n))
+
+TE_family_summary
+
+```
+## Visualize Chromatin States and TE overlap for shared open and closed peak genes found in TNF-NfkB hallmark
+```{r}
+library(dplyr)
+library(ggplot2)
+library(forcats)
+
+# 1. Simplify peak_annotation and filter for selected categories
+peak_summary_filtered <- peak_summary %>%
+  mutate(peak_category = case_when(
+    grepl("Promoter", peak_annotation) ~ "Promoter",
+    grepl("Intron", peak_annotation) ~ "Intron",
+    grepl("Distal Intergenic", peak_annotation) ~ "Distal Intergenic",
+    grepl("Exon", peak_annotation) ~ "Exon",
+    grepl("3' UTR", peak_annotation) ~ "3' UTR",
+    TRUE ~ NA_character_
+  )) %>%
+  filter(!is.na(peak_category))  # keep only desired categories
+
+# 2. Create readable fill labels
+peak_summary_filtered <- peak_summary_filtered %>%
+  mutate(fill_label = case_when(
+    state == "open_alc" & overlaps_TE ~ "Open (TE)",
+    state == "open_alc" & !overlaps_TE ~ "Open (no TE)",
+    state == "closed_alc" & overlaps_TE ~ "Closed (TE)",
+    state == "closed_alc" & !overlaps_TE ~ "Closed (no TE)"
+  ))
+
+# 3. Make gene names factor for ordering
+peak_summary_filtered$annotated_genes <- fct_reorder(
+  peak_summary_filtered$annotated_genes,
+  peak_summary_filtered$n,
+  .fun='sum'
+)
+
+# 4. Plot
+p <- ggplot(peak_summary_filtered, aes(x=annotated_genes, y=n, fill=fill_label)) +
+  geom_bar(stat="identity", position="stack") +
+  facet_wrap(~peak_category, scales="free_y") +
+  theme_bw() +
+  labs(
+    x="NFκB target gene",
+    y="Number of peaks",
+    fill="Peak state & TE overlap"
+  ) +
+  theme(axis.text.x = element_text(angle=45, hjust=1))
+p
+# 5. Save as PDF
+ggsave("NFkB_peak_fragmentation_filtered.pdf", plot = p, width = 15, height = 6)
+
+```
+
+## Fisher exact test for testing if TE alcohol peaks overlap independent with chromatin states (open vs. closed) of the shared TNF-NFkB target genes in alcohol
+```{r}
+nfkb_test <- peak_summary %>%
+  filter(state %in% c("open_alc", "closed_alc")) %>%
+  count(state, overlaps_TE) %>%
+  tidyr::pivot_wider(names_from = overlaps_TE, values_from = n, values_fill = 0)
+
+nfkb_test
+fisher.test(as.matrix(nfkb_test[, c("TRUE", "FALSE")]))
+
+```
+
+The Odd Ratio of 0.022 and p value 9.67e-08 suggest that the TE peaks are preferentially open within TNF-NFkB target loci in alcohol-exposed aged HSCs
+
+What I can say
+TNF–NFκB pathway genes undergo bidirectional chromatin remodeling under alcohol
+Accessibility is redistributed from canonical promoter regions toward TE-containing distal elements
+
+This explains why the pathway appears in both open and closed ORA results
+
+I cannot yet say:
+That TE enhancers drive NFκB activation (mechanism not proven)
+That promoter closing causes repression (expression data must align gene-by-gene)
+That this is NFκB-specific unless you show it’s stronger than background pathways
+
+In other words, I can say "biological model of stress-induced regulatory reorganization"
+
+## ORA analysis on Reactome Pathways
+```{r}
+library(clusterProfiler)
+library(ReactomePA)
+library(enrichplot)
+library(ggplot2)
+
+# I use the following inputs I generated before doing ORA Hallmark
+# open_hsc1_alc_genes_unique_entrez$ENTREZID
+# closed_hsc1_alc_genes_unique_entrez$ENTREZID
+
+# Reactome ORA
+reactome_open <- enrichPathway(
+  gene = open_hsc1_alc_genes_unique_entrez$ENTREZID,
+  organism = "mouse",
+  pvalueCutoff = 0.05,
+  readable = TRUE
+)
+
+reactome_closed <- enrichPathway(
+  gene = closed_hsc1_alc_genes_unique_entrez$ENTREZID,
+  organism = "mouse",
+  pvalueCutoff = 0.05,
+  readable = TRUE
+)
+
+# Inspect top hits
+head(reactome_open)
+head(reactome_closed)
+
+# Combined dotplot for visual comparison
+library(cowplot)
+
+p_open <- dotplot(reactome_open, showCategory = 20) + ggtitle("Open Peaks Reactome ORA")
+p_closed <- dotplot(reactome_closed, showCategory = 20) + ggtitle("Closed Peaks Reactome ORA")
+
+combined_plot <- plot_grid(p_open, p_closed, ncol = 2)
+combined_plot
+
+# Save combined plot
+pdf("Reactome_ORA_Open_vs_Closed.pdf", width = 14, height = 7)
+plot_grid(p_open, p_closed, ncol = 2)
+dev.off()
+
+```
+
+```{r}
+library(tibble)
+library(tidyr)
+
+TERM2GENE <- enframe(reactome_list_entrez, name = "Pathway", value = "Gene") %>%
+  unnest(cols = c(Gene))
+
+open_lthsc1_reactome_res <- enricher(
+  gene        = open_hsc1_alc_genes_unique_entrez$ENTREZID,
+  TERM2GENE   = TERM2GENE,
+  pvalueCutoff = 0.05
+)
+
+closed_lthsc1_reactome_res <- enricher(
+  gene        = closed_hsc1_alc_genes_unique_entrez$ENTREZID,
+  TERM2GENE   = TERM2GENE,
+  pvalueCutoff = 0.05
+)
+```
+
+
+
+```{r}
+#remotes::install_github("jcalendo/coriell")
+library(coriell)
+
+hsc1_pantherGo_open<-panther_go(
+  open_hsc1_alc_genes_unique,
+  "10090",
+  "biological_process",
+  ref_input_list = NULL,
+  enrichment_test_type = "fisher",
+  correction = "fdr",
+  verbose = 0
+)
+hsc1_pantherGo_open
+
+library(ggplot2)
+library(dplyr)
+
+# Select top 20 terms by FDR
+top_terms <- hsc1_pantherGo_open %>%
+  arrange(fdr) %>%
+  head(20)
+
+top_terms_df <- as.data.frame(top_terms, stringsAsFactors = FALSE)
+top_terms_df$fold_enrichment <- as.numeric(top_terms_df$fold_enrichment)
+top_terms_df <- top_terms_df[!is.na(top_terms_df$fold_enrichment), ]
+top_terms_df$term <- sapply(top_terms_df$term, function(x) {
+  if (is.list(x)) return(x[[1]]) else return(as.character(x))
+})
+
+top20 <- top_terms_df[1:20, ]
+ggplot(top20, aes(x = reorder(term, -fold_enrichment), y = fold_enrichment)) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  labs(x = "GO Term", y = "Fold Enrichment", title = "Top 20 HSC1 PANTHER GO Terms") +
+  theme_minimal()
+
+
+```
+
+
+###########################-----#############
+#16 ORA analysis approach 2
+## Extracting genes associated with alcohol induced-open peaks in LT-HSC1
+```{r}
+# 1️⃣ Get open peaks (FDR <= 0.05 & log2FC >= 0.58)
+lthsc1_open_peaks_alc <- getMarkers(
+  markerTesthsc1_OA,
+  cutOff = "FDR <= 0.05 & Log2FC >= 0.58",
+  returnGR = TRUE
+)
+lthsc1_alc_open_peaks <- lthsc1_open_peaks_alc$`LT_HSC1_Old alcohol`
+
+# 2️⃣ Run GREAT to associate peaks with genes
+great_lthsc1_alc_open <- great(
+  lthsc1_alc_open_peaks,
+  gene_sets = hallmark_gene_sets, 
+  "mm10"   # explicitly specify genome
+)
+
+# 3️⃣ Get peak-gene associations
+hsc1_alc_open_genes <- getRegionGeneAssociations(great_lthsc1_alc_open)
+
+# 4️⃣ Expand duplicate peaks across genes
+hsc1_alc_open_genes <- as.data.frame(hsc1_alc_open_genes)
+expanded_hsc1_alc_open_genes <- hsc1_alc_open_genes |>
+  tidyr::unnest(c(annotated_genes, dist_to_TSS))
+
+# 5️⃣ Save to Excel
+library(writexl)
+write_xlsx(
+  expanded_hsc1_alc_open_genes,
+  path = "LT-HSC1_alcohol_open_peaks_associated_genes.xlsx",
+  col_names = TRUE,
+  format_headers = TRUE
+)
+
+```
+
+## Extracting genes associated with alcohol induced closed peaks in LT-HSC1
+```{r}
+# 1️⃣ Get closed peaks
+lthsc1_closed_peaks_alc <- getMarkers(
+  markerTesthsc1_OA, 
+  cutOff = "FDR <= 0.05 & Log2FC <= -0.58", 
+  returnGR = TRUE
+)
+lthsc1_alc_closed_peaks <- lthsc1_closed_peaks_alc$`LT_HSC1_Old alcohol`
+
+# 2️⃣ Run GREAT
+great_lthsc1_alc_closed <- great(
+  lthsc1_alc_closed_peaks, 
+  gene_sets = hallmark_gene_sets, "mm10"
+)
+
+# 3️⃣ Get peak-gene associations
+hsc1_alc_closed_genes <- getRegionGeneAssociations(great_lthsc1_alc_closed)
+
+# 4️⃣ Expand duplicate peaks across genes
+hsc1_alc_closed_genes <- as.data.frame(hsc1_alc_closed_genes)
+expanded_hsc1_alc_closed_genes <- hsc1_alc_closed_genes |>
+  tidyr::unnest(c(annotated_genes, dist_to_TSS))
+
+# 5️⃣ Save to Excel
+library(writexl)
+write_xlsx(
+  expanded_hsc1_alc_closed_genes,
+  path = "LT-HSC1_alcohol_closed_peaks_associated_genes.xlsx",
+  col_names = TRUE,
+  format_headers = TRUE
+)
+
+```
+
+## Extracting genes associated with alcohol-induced open peaks in LT-HSC2
+```{r}
+# 1️⃣ Get open peaks in LT_HSC2 (FDR <= 0.05 & log2FC >= 0.58)
+lthsc2_open_peaks_alc <- getMarkers(
+  markerTesthsc2_OA,                  # differential test object for LT_HSC2
+  cutOff = "FDR <= 0.05 & Log2FC >= 0.58",
+  returnGR = TRUE
+)
+lthsc2_alc_open_peaks <- lthsc2_open_peaks_alc$`LT_HSC2_Old alcohol`
+
+# 2️⃣ Run GREAT to associate peaks with genes
+great_lthsc2_alc_open <- great(
+  lthsc2_alc_open_peaks,
+  gene_sets = hallmark_gene_sets,
+  "mm10"
+)
+
+# 3️⃣ Get peak-gene associations
+hsc2_alc_open_genes <- getRegionGeneAssociations(great_lthsc2_alc_open)
+
+# 4️⃣ Expand duplicate peaks across genes
+hsc2_alc_open_genes <- as.data.frame(hsc2_alc_open_genes)
+expanded_hsc2_alc_open_genes <- hsc2_alc_open_genes |>
+  tidyr::unnest(c(annotated_genes, dist_to_TSS))
+
+# 5️⃣ Save to Excel
+library(writexl)
+write_xlsx(
+  expanded_hsc2_alc_open_genes,
+  path = "LT-HSC2_alcohol_open_peaks_associated_genes.xlsx",
+  col_names = TRUE,
+  format_headers = TRUE
+)
+
+```
+## Extracting genes associated with alcohol-induced closed peaks in LT-HSC2
+```{r}
+# 1️⃣ Get closed peaks in LT_HSC2 (FDR <= 0.05 & log2FC <= -0.58)
+lthsc2_closed_peaks_alc <- getMarkers(
+  markerTesthsc2_OA,                  # differential test object for LT_HSC2
+  cutOff = "FDR <= 0.05 & Log2FC <= -0.58",
+  returnGR = TRUE
+)
+lthsc2_alc_closed_peaks <- lthsc2_closed_peaks_alc$`LT_HSC2_Old alcohol`
+
+# 2️⃣ Run GREAT to associate peaks with genes
+great_lthsc2_alc_closed <- great(
+  lthsc2_alc_closed_peaks,
+  gene_sets = hallmark_gene_sets,
+  "mm10"
+)
+
+# 3️⃣ Get peak-gene associations
+hsc2_alc_closed_genes <- getRegionGeneAssociations(great_lthsc2_alc_closed)
+
+# 4️⃣ Expand duplicate peaks across genes
+hsc2_alc_closed_genes <- as.data.frame(hsc2_alc_closed_genes)
+expanded_hsc2_alc_closed_genes <- hsc2_alc_closed_genes |>
+  tidyr::unnest(c(annotated_genes, dist_to_TSS))
+
+# 5️⃣ Save to Excel
+library(writexl)
+write_xlsx(
+  expanded_hsc2_alc_closed_genes,
+  path = "LT-HSC2_alcohol_closed_peaks_associated_genes.xlsx",
+  col_names = TRUE,
+  format_headers = TRUE
+)
+
+```
+
+## GO analysis on associated genes
+## Preparation
+```{r}
+# install required packages
+#BiocManager::install(c(
+ # "clusterProfiler", # enrichment analysis
+  #"org.Mm.eg.db", # mouse genome annotation
+  #"ReactomePA" # Reactome pathway enrichment
+#))
+
+library(clusterProfiler)
+library(org.Mm.eg.db)
+library(ReactomePA)
+library(msigdbr)
+library(dplyr)
+library(tidyr)
+library(writexl)
+library(ggplot2)
+library(enrichplot)   # optional, for enrichment visualizations
+
+```
+## ORA analysis for LT-HSC1
+### Get background genes associated with peaks for LT-HSC1
+```{r}
+#Step 1️⃣ Get all tested peaks (no FDR or FC filtering)
+all_peaks <- getMarkers(
+  markerTesthsc1_OA,
+  cutOff = "FDR <= 1",
+  returnGR = TRUE
+)$`LT_HSC1_Old alcohol`
+
+#Step 2️⃣ Run GREAT on all peaks
+great_all <- great(
+  all_peaks, 
+  gene_sets = hallmark_gene_sets, # i supplied hallmark geneset just to make it work but I do not care enrichment at this step
+  "mm10"
+)
+
+#Step 3️⃣ Extract all associated genes
+bg_gene_assoc <- getRegionGeneAssociations(great_all)
+
+# Convert to vector of gene symbols
+bg_genes <- unique(unlist(bg_gene_assoc$annotated_genes))
+
+length(bg_genes)
+
+#3 map bacground genes to Entrez
+bg_entrez <- bitr(
+  bg_genes,
+  fromType = "SYMBOL",
+  toType   = "ENTREZID",
+  OrgDb    = org.Mm.eg.db
+)
+
+mapping_rate_bg <- nrow(bg_entrez) / length(bg_genes)
+mapping_rate_bg
+
+```
+
+### perform ORA calculation in LT-HSC1 open peaks
+```{r}
+#1 collapse to unique genes
+lthsc1_open_genes_unique<-unique(expanded_hsc1_alc_open_genes$annotated_genes)
+#2 Map gene ID to Entrez ID
+library(clusterProfiler)
+library(org.Mm.eg.db)
+
+lthsc1_open_genes_unique_entrez <- bitr(
+  lthsc1_open_genes_unique,
+  fromType = "SYMBOL",
+  toType   = "ENTREZID",
+  OrgDb    = org.Mm.eg.db
+)
+
+#3 sanity check
+mapping_rate <- nrow(lthsc1_open_genes_unique_entrez) / length(lthsc1_open_genes_unique)
+mapping_rate
+
+library(msigdbr)
+library(clusterProfiler)
+
+hallmark_df <- msigdbr(
+  species = "Mus musculus",
+  category = "H"
+)
+
+# IMPORTANT: two-column data.frame
+hallmark_term2gene <- hallmark_df[, c("gs_name", "entrez_gene")]
+
+head(hallmark_term2gene)
+
+ora_hallmark_lthsc1_open_peaks <- enricher(
+  gene      = lthsc1_open_genes_unique_entrez$ENTREZID,
+  universe  = bg_entrez$ENTREZID,
+  TERM2GENE = hallmark_term2gene,
+  pAdjustMethod = "BH",
+  qvalueCutoff  = 0.05,
+  minGSSize     = 10,
+  maxGSSize     = 500
+)
+
+hallmark_res_lthsc1_open_peaks <- as.data.frame(ora_hallmark_lthsc1_open_peaks)
+head(hallmark_res_lthsc1_open_peaks)
+
+library(enrichplot)
+
+dotplot(ora_hallmark_lthsc1_open_peaks, showCategory = 20) +
+  ggtitle("LT-HSC1 Alcohol – Open Peaks (Hallmark ORA)")
+
+barplot(ora_hallmark_lthsc1_open_peaks, showCategory = 20)
+
+
+```
+
+###Perform ORA calculation in LT-HSC1 closed peaks
+```{r}
+### perform ORA calculation in LT-HSC1 closed peaks
+# 1️⃣ collapse to unique genes
+lthsc1_closed_genes_unique <- unique(expanded_hsc1_alc_closed_genes$annotated_genes)
+
+# 2️⃣ Map gene ID to Entrez ID
+library(clusterProfiler)
+library(org.Mm.eg.db)
+
+lthsc1_closed_genes_unique_entrez <- bitr(
+  lthsc1_closed_genes_unique,
+  fromType = "SYMBOL",
+  toType   = "ENTREZID",
+  OrgDb    = org.Mm.eg.db
+)
+
+# 3️⃣ sanity check
+mapping_rate <- nrow(lthsc1_closed_genes_unique_entrez) / length(lthsc1_closed_genes_unique)
+mapping_rate
+
+# 4️⃣ Get Hallmark gene sets
+library(msigdbr)
+library(clusterProfiler)
+
+hallmark_df <- msigdbr(
+  species = "Mus musculus",
+  collection = "H"
+)
+
+# 5️⃣ Prepare TERM2GENE
+hallmark_term2gene <- hallmark_df[, c("gs_name", "entrez_gene")]
+
+# 6️⃣ Run ORA
+ora_hallmark_lthsc1_closed_peaks <- enricher(
+  gene      = lthsc1_closed_genes_unique_entrez$ENTREZID,
+  universe  = bg_entrez$ENTREZID,
+  TERM2GENE = hallmark_term2gene,
+  pAdjustMethod = "BH",
+  qvalueCutoff  = 0.05,
+  minGSSize     = 10,
+  maxGSSize     = 500
+)
+
+# 7️⃣ Convert results to data.frame
+hallmark_res_lthsc1_closed_peaks <- as.data.frame(ora_hallmark_lthsc1_closed_peaks)
+head(hallmark_res_lthsc1_closed_peaks)
+
+# 8️⃣ Visualization
+library(enrichplot)
+
+dotplot(ora_hallmark_lthsc1_closed_peaks, showCategory = 20) +
+  ggtitle("LT-HSC1 Alcohol – Closed Peaks (Hallmark ORA)")
+
+barplot(ora_hallmark_lthsc1_closed_peaks, showCategory = 20)
+
+# 9️⃣ Save results
+library(writexl)
+write_xlsx(
+  hallmark_res_lthsc1_closed_peaks,
+  path = "ORA_Hallmark_LTHSC1_ClosedPeaks.xlsx"
+)
+
+```
+
+#17 Perform GO using full rGREAT functions on TE peaks (Alc and Ctrl HSCs)
+## GO on TE-associated peaks LT-HSC1
+```{r}
+library(msigdbr)
+library(rGREAT)
+library(org.Mm.eg.db)
+library(clusterProfiler)
+library(rrvgo)
+
+
+# ==========================
+# Hallmark enrichment
+# ==========================
+hsc1_te_hallmark_alc<-great(lthsc1_tes_alcohol, gene_sets = hallmark_gene_sets, "mm10")
+hsc1_te_hallmark_ctrl<-great(lthsc1_tes_control, gene_sets = hallmark_gene_sets, "mm10")
+
+#Extract the most  significant gene sets based on p_adjust and fold change
+selected_hsc1_te_hallmark_res_alc <- getEnrichmentTable(hsc1_te_hallmark_alc, min_region_hits=5) %>% 
+  dplyr::filter( gene_set_size <= 700) |> dplyr::filter(p_adjust <= 0.05 & fold_enrichment >= 2)
+
+selected_hsc1_te_hallmark_res_ctrl <- getEnrichmentTable(hsc1_te_hallmark_ctrl, min_region_hits=5) %>% 
+  dplyr::filter( gene_set_size <= 700) |> dplyr::filter(p_adjust <= 0.05 & fold_enrichment >= 2)
+
+# ==========================
+# Reactome enrichment
+# ==========================
+# Reactome
+
+# Get Reactome gene sets for mouse (mm10)
+#reactome_gene_sets <- msigdbr(species = "Mus musculus", category = "C2", subcategory = "CP:REACTOME")
+
+# Convert into list format for rGREAT
+#reactome_list <- split(reactome_gene_sets$gene_symbol, reactome_gene_sets$gs_name)
+
+# Flatten gene sets to Entrez IDs
+#reactome_list_entrez <- lapply(reactome_list, function(genes) {
+#  mapped <- bitr(genes, fromType="SYMBOL", toType="ENTREZID", OrgDb=org.Mm.eg.db)
+ # unique(mapped$ENTREZID)
+#})
+
+hsc1_te_reactome_alc <- great(lthsc1_tes_alcohol, gene_sets = reactome_list_entrez, "mm10")
+hsc1_te_reactome_ctrl <- great(lthsc1_tes_control, gene_sets = reactome_list_entrez, "mm10")
+
+#Extract the most  significant gene sets based on p_adjust and fold change
+selected_hsc1_te_reactome_res_alc <- getEnrichmentTable(hsc1_te_reactome_alc, min_region_hits=5) %>% 
+  dplyr::filter( gene_set_size <= 700) |> dplyr::filter(p_adjust <= 0.05 & fold_enrichment >= 2)
+
+selected_hsc1_te_reactome_res_ctrl <- getEnrichmentTable(hsc1_te_reactome_ctrl,  min_region_hits=30) %>% 
+  dplyr::filter( gene_set_size <= 700) |> dplyr::filter(p_adjust <= 0.05 & fold_enrichment >= 2)
+
+# ==========================
+# GOBP enrichment
+# ==========================
+#### GO BP ######
+hsc1_te_goBP_alc<-great(lthsc1_tes_alcohol, gene_sets = "GO:BP", "mm10")
+hsc1_te_goBP_ctrl<-great(lthsc1_tes_control, gene_sets = "GO:BP", "mm10")
+
+#Extract the most  significant gene sets based on p_adjust and fold change
+selected_hsc1_te_goBP_res_alc <- getEnrichmentTable(hsc1_te_goBP_alc, min_region_hits=5) %>% 
+  dplyr::filter(gene_set_size <= 700) |> dplyr::filter(p_adjust <= 0.05 & fold_enrichment >= 2)
+
+selected_hsc1_te_goBP_res_ctrl <- getEnrichmentTable(hsc1_te_goBP_ctrl, min_region_hits=5) %>% 
+  dplyr::filter(gene_set_size <= 700) |> dplyr::filter(p_adjust <= 0.05 & fold_enrichment >= 2)
+
+
+# Save the enrichment results
+library(openxlsx)
+write.xlsx(
+  list(
+    Hallmark_hsc1_te_alcohol = selected_hsc1_te_hallmark_res_alc,
+    Hallmark_hsc1_te_control = selected_hsc1_te_hallmark_res_ctrl,
+    Reactome_hsc1_te_alcohol = selected_hsc1_te_reactome_res_alc,
+    Reactome_hsc1_te_control = selected_hsc1_te_reactome_res_ctrl,
+    goBP_hsc1_te_alcohol = selected_hsc1_te_goBP_res_alc,
+    goBP_hsc1_te_control = selected_hsc1_te_goBP_res_ctrl
+  ),
+  file = "rGREAT_ORA_analysis_lt-hsc1.xlsx"
+)
+
+```
+
+## GO on TE-associated peaks LT-HSC2
+```{r}
+# Required libraries
+library(rGREAT)
+library(msigdbr)
+library(clusterProfiler)
+library(org.Mm.eg.db)
+library(dplyr)
+
+# ==========================
+# Hallmark enrichment
+# ==========================
+# Alcohol TE peaks
+hsc2_te_hallmark_alc <- great(lthsc2_tes_alcohol, gene_sets = hallmark_gene_sets, "mm10")
+# Control TE peaks
+hsc2_te_hallmark_ctrl <- great(lthsc2_tes_control, gene_sets = hallmark_gene_sets, "mm10")
+
+# Get enrichment tables
+selected_hsc2_te_hallmark_res_alc <- getEnrichmentTable(hsc2_te_hallmark_alc, min_region_hits=5) %>% 
+  dplyr::filter( gene_set_size <= 700) |> dplyr::filter(p_adjust <= 0.05 & fold_enrichment >= 2)
+
+selected_hsc2_te_hallmark_res_ctrl <- getEnrichmentTable(hsc2_te_hallmark_ctrl, min_region_hits=5) %>% 
+  dplyr::filter( gene_set_size <= 700) |> dplyr::filter(p_adjust <= 0.05 & fold_enrichment >= 2)
+
+# ==========================
+# Reactome enrichment
+# ==========================
+# Get Reactome gene sets for mouse
+#reactome_gene_sets <- msigdbr(species = "Mus musculus", category = "C2", subcategory = "CP:REACTOME")
+
+# Convert into list format for rGREAT
+#reactome_list <- split(reactome_gene_sets$gene_symbol, reactome_gene_sets$gs_name)
+
+# Convert gene symbols to Entrez IDs
+#reactome_list_entrez <- lapply(reactome_list, function(genes) {
+ # mapped <- bitr(genes, fromType="SYMBOL", toType="ENTREZID", OrgDb=org.Mm.eg.db)
+  #unique(mapped$ENTREZID)
+#})
+
+# Alcohol TE peaks
+hsc2_te_reactome_alc <- great(lthsc2_tes_alcohol, gene_sets = reactome_list_entrez, "mm10")
+# Control TE peaks
+hsc2_te_reactome_ctrl <- great(lthsc2_tes_control, gene_sets = reactome_list_entrez, "mm10")
+
+# Get enrichment tables
+selected_hsc2_te_reactome_res_alc <- getEnrichmentTable(hsc2_te_reactome_alc, min_region_hits=5) %>% 
+  dplyr::filter( gene_set_size <= 700) |> dplyr::filter(p_adjust <= 0.05 & fold_enrichment >= 2)
+
+selected_hsc2_te_reactome_res_ctrl <- getEnrichmentTable(hsc2_te_reactome_ctrl, min_region_hits=5) %>% 
+  dplyr::filter(gene_set_size <= 700) |> dplyr::filter(p_adjust <= 0.05 & fold_enrichment >= 2)
+
+# ==========================
+# GO BP enrichment
+# ==========================
+hsc2_te_goBP_alc<-great(lthsc2_tes_alcohol, gene_sets = "GO:BP", "mm10")
+hsc2_te_goBP_ctrl<-great(lthsc2_tes_control, gene_sets = "GO:BP", "mm10")
+
+## Extract gene sets that has more specificities based on <500 genes per set
+selected_hsc2_te_goBP_res_alc <- getEnrichmentTable(hsc2_te_goBP_alc, min_region_hits=5) %>%
+  dplyr::filter(gene_set_size <= 700) |>
+  dplyr::filter(p_adjust <= 0.05 & fold_enrichment >= 2)
+
+selected_hsc2_te_goBP_res_ctrl <- getEnrichmentTable(hsc2_te_goBP_ctrl, min_region_hits=5) %>%
+  dplyr::filter(gene_set_size <= 700) |>
+  dplyr::filter(p_adjust <= 0.05 & fold_enrichment >= 2)
+
+# Save the enrichment results
+library(openxlsx)
+write.xlsx(
+  list(
+    Hallmark_hsc2_te_alcohol = selected_hsc2_te_hallmark_res_alc,
+    Hallmark_hsc2_te_control = selected_hsc2_te_hallmark_res_ctrl,
+    Reactome_hsc2_te_alcohol = selected_hsc2_te_reactome_res_alc,
+    Reactome_hsc2_te_control = selected_hsc2_te_reactome_res_ctrl,
+    goBP_hsc2_te_alcohol = selected_hsc2_te_goBP_res_alc,
+    goBP_hsc2_te_control = selected_hsc2_te_goBP_res_ctrl
+  ),
+  file = "rGREAT_ORA_analysis_lt-hsc2.xlsx"
+)
+
+```
+
+## Reducing Semantic redundancy of GO terms (Test code for lthsc1 goBP ctrl results)
+### (code testing!) LT-HSC1 control peaks goBP 
+```{r}
+library(msigdbr)
+library(rGREAT)
+library(org.Mm.eg.db)
+library(clusterProfiler)
+library(rrvgo)
+# Prepare your GO results
+goRes <- selected_hsc1_te_goBP_res_ctrl   # example
+scores <- setNames(goRes$fold_enrichment, goRes$id)
+
+# Calculate semantic similarity matrix (GO BP)
+simMatrix <- calculateSimMatrix(
+  names(scores),
+  orgdb = "org.Mm.eg.db",
+  ont   = "BP",
+  method = "Rel"
+)
+
+# Reduce redundancy
+# this reduces redundancy on terms and leaving only the parent terms
+reduced <- reduceSimMatrix(
+  simMatrix,
+  scores   = scores,
+  threshold = 0.7,
+  orgdb = "org.Mm.eg.db"
+)
+
+# Representative GO terms
+head(reduced)
+
+# subset the original GREAT table for the reduced terms
+rep_terms <- unique(reduced$parent)
+
+rep_table <- selected_hsc1_te_goBP_res_ctrl %>%
+  dplyr::filter(id %in% rep_terms)
+
+```
+
+The codes above works nicely for reducing GO semantic terms, below is the reusable function to do the same purpose for other peak sets
+
+### Function to reduce GO redundancy
+```{r}
+reduce_GO_redundancy <- function(
+  go_table,
+  score_col   = "fold_enrichment",
+  id_col      = "id",
+  orgdb       = "org.Mm.eg.db",
+  ont         = "BP",
+  sim_method  = "Rel",
+  threshold   = 0.7
+) {
+
+  # --- sanity checks ---
+  stopifnot(score_col %in% colnames(go_table))
+  stopifnot(id_col %in% colnames(go_table))
+
+  # --- prepare scores ---
+  scores <- setNames(go_table[[score_col]], go_table[[id_col]])
+
+  # --- calculate semantic similarity ---
+  simMatrix <- calculateSimMatrix(
+    names(scores),
+    orgdb = orgdb,
+    ont   = ont,
+    method = sim_method
+  )
+
+  # --- reduce redundancy ---
+  reduced <- reduceSimMatrix(
+    simMatrix,
+    scores    = scores,
+    threshold = threshold,
+    orgdb     = orgdb
+  )
+
+  # --- extract representative GO terms ---
+  rep_terms <- unique(reduced$parent)
+
+  rep_table <- go_table |>
+    dplyr::filter(.data[[id_col]] %in% rep_terms)
+
+  # --- return everything ---
+  return(list(
+    rep_table = rep_table,   # for figures & interpretation
+    reduced   = reduced,     # rrvgo structure (clusters)
+    simMatrix = simMatrix    # optional, for diagnostics
+  ))
+}
+
+```
+
+### Perform the Semantic Reduction of GO terms for lthsc1 ctrl goBP
+```{r}
+res_hsc1.te.peaks_ctrl_go <- reduce_GO_redundancy(
+  go_table = selected_hsc1_te_goBP_res_ctrl
+)
+
+rep_table_hsc1.te.peaks_ctrl <- res_hsc1.te.peaks_ctrl_go$rep_table
+
+```
+
+### Perform the Semantic Reduction of GO terms for lthsc1 alc goBP
+```{r}
+res_hsc1.te.peaks_alc_go <- reduce_GO_redundancy(
+  go_table = selected_hsc1_te_goBP_res_alc
+)
+
+rep_table_hsc1.te.peaks_alc <- res_hsc1.te.peaks_alc_go$rep_table
+
+```
+
+### Perform the Semantic Reduction of GO terms for lthsc2 ctrl goBP
+```{r}
+res_hsc2.te.peaks_ctrl_go <- reduce_GO_redundancy(
+  go_table = selected_hsc2_te_goBP_res_ctrl
+)
+
+rep_table_hsc2.te.peaks_ctrl <- res_hsc2.te.peaks_ctrl_go$rep_table
+
+```
+
+### Perform the Semantic Reduction of GO terms for lthsc2 alc goBP
+```{r}
+res_hsc2.te.peaks_alc_go <- reduce_GO_redundancy(
+  go_table = selected_hsc2_te_goBP_res_alc
+)
+
+rep_table_hsc2.te.peaks_alc <- res_hsc2.te.peaks_alc_go$rep_table
+
+```
+
+### Compile the enrichment results into Excel table
+```{r}
+# Save the enrichment results
+library(openxlsx)
+write.xlsx(
+  list(
+    goBP_hsc1_te_controll = rep_table_hsc1.te.peaks_ctrl,
+    goBP_hsc1_te_alcohol = rep_table_hsc1.te.peaks_alc,
+    goBP_hsc2_te_control = rep_table_hsc2.te.peaks_ctrl,
+    goBP_hsc2_te_alcohol = rep_table_hsc2.te.peaks_alc
+  ),
+  file = "rGREAT_goBP_reduced_semantic_lthsc1-lthsc2.TE.peaks.xlsx"
+)
+
+```
+
+
+Since there are several goBP terms are both enriched in the alcohol and control peaks, I want to quantify how many were overlap and unique terms for both conditions.
+## Getting the overlap and unique Terms
+```{r}
+compare_GO_terms <- function(ctrl_table, alc_table, id_col = "id") {
+  
+  # Extract GO IDs
+  ctrl_terms <- ctrl_table[[id_col]]
+  alc_terms  <- alc_table[[id_col]]
+  
+  # Shared and unique terms
+  shared_terms <- intersect(ctrl_terms, alc_terms)
+  ctrl_only    <- setdiff(ctrl_terms, alc_terms)
+  alc_only     <- setdiff(alc_terms, ctrl_terms)
+  
+  # Merge tables for shared terms to compare fold enrichment
+  merged <- merge(
+    ctrl_table,
+    alc_table,
+    by = id_col,
+    suffixes = c("_ctrl", "_alc")
+  )
+  
+  # Compute delta fold enrichment
+  merged$delta_FE <- merged$fold_enrichment_alc - merged$fold_enrichment_ctrl
+  
+  # Return results as a list
+  return(list(
+    shared_terms = shared_terms,
+    ctrl_only    = ctrl_only,
+    alc_only     = alc_only,
+    merged_FE    = merged
+  ))
+}
+
+
+res_hsc1 <- compare_GO_terms(
+  rep_table_hsc1.te.peaks_ctrl,
+  rep_table_hsc1.te.peaks_alc
+)
+
+res_hsc2 <- compare_GO_terms(
+  rep_table_hsc2.te.peaks_ctrl,
+  rep_table_hsc2.te.peaks_alc
+)
+
+```
+
+## Ploting GO results in faceted dotplots
+```{r}
+library(dplyr)
+library(ggplot2)
+
+# Create a new plotting dataframe
+plot_go <- bind_rows(
+  rep_table_hsc1.te.peaks_ctrl %>% mutate(HSC = "HSC1", Condition = "Control"),
+  rep_table_hsc1.te.peaks_alc  %>% mutate(HSC = "HSC1", Condition = "Alcohol"),
+  rep_table_hsc2.te.peaks_ctrl %>% mutate(HSC = "HSC2", Condition = "Control"),
+  rep_table_hsc2.te.peaks_alc  %>% mutate(HSC = "HSC2", Condition = "Alcohol")
+) %>%
+  mutate(logFDR = -log10(p_adjust))  # use p_adjust instead of FDR
+
+plot_go <- plot_go %>% mutate(GeneRatio = observed_gene_hits/gene_set_size) %>%
+  mutate(
+    Condition = factor(Condition, levels = c("Control", "Alcohol")),
+    HSC = factor(HSC, levels = c("HSC1", "HSC2"))
+  )
+
+hsc1.te_alc_go <- c("positive regulation of transcription of nucleolar large rRNA by RNA polymerase", "positive regulation of mitochondrial membrane permeability", "regulation of interleukin-1-mediated signaling pathway", "G1 to G0 transition", "positive regulation of cytokine production involved in inflammatory response", "respiratory burst involved in inflammatory response"
+)
+
+hsc1.te_ctrl_go <- c("antigen processing and presentation of exogenous peptide antigen via MHC class II", "interleukin-4-mediated signaling pathway", "positive regulation of MHC class I biosynthetic process", "positive regulation of hemoglobin biosynthetic process", "positive regulation of MHC class II biosynthetic process", ""  
+)
+
+hsc2.te_alc_go <- c("complement receptor mediated signaling pathway",
+  "positive regulation of response to type II interferon", "negative regulation of miRNA processing", "negative regulation of hematopoietic stem cell differentiation", "sno(s)RNA metabolic process"
+)
+
+hsc2.te_ctrl_go <- c(
+"antigen processing and presentation of exogenous peptide antigen via MHC class II", "peptide antigen assembly with MHC class II protein complex", "definitive erythrocyte differentiation", "retrotransposon silencing"  
+)
+
+go_terms_to_plot <- c(hsc1.te_alc_go, hsc1.te_ctrl_go, hsc2.te_alc_go, hsc2.te_ctrl_go)
+  
+plot_go_final <- plot_go%>%
+  filter(description %in% go_terms_to_plot)
+
+
+# Select top GO terms per HSC x Condition
+#top_plot_go <- plot_go %>%
+ # group_by(HSC, Condition) %>%
+  #slice_min(order_by = p_adjust, n = 15) %>%  # top 15 by adjusted p-value
+  #ungroup()
+
+
+# Generate dotplot
+q <-ggplot(plot_go_final, aes(x = Condition, y = reorder(description, logFDR),
+                        size = logFDR, color = fold_enrichment)) +
+  geom_point() +
+  facet_wrap(~HSC, scales = "free_y") +
+  scale_color_viridis_c(option = "D") +
+  theme_bw() +
+  theme(
+    axis.text.y = element_text(size = 8),
+    strip.text = element_text(face = "bold"),
+    axis.title.y = element_blank()
+  ) +
+  labs(
+    color = "Fold Enrichment",
+    size = "-log10(FDR)",
+    title = "GO Biological Process on TE Peaks"
+  )
+
+ggsave("GO_Biological_Process_on_TE_Peaks.pdf", plot = q, width = 12, height = 5)
+```
+
+
+##Save reactome terms
+```{r}
+library(openxlsx)
+write.xlsx(
+  list(
+    goBP_hsc2_te_alcohol = selected_hsc1_te_reactome_res_alc,
+    goBP_hsc2_te_control = selected_hsc1_te_reactome_res_ctrl,
+    goBP_hsc2_te_alcohol = selected_hsc2_te_goBP_res_alc,
+    goBP_hsc2_te_control = selected_hsc2_te_goBP_res_ctrl
+  ),
+  file = "rGREAT_GOBP_analysis_lt-hsc1-2.xlsx"
+)
+```
+
+## Analysis to find the overlapping genes of GO Terms to respective peaks
+```{r}
+## Extract genomic regions 
+regions_hsc2_te_goBP_alc<-getRegionGeneAssociations(hsc2_te_goBP_alc)
+regions_hsc2_te_goBP_ctrl<-getRegionGeneAssociations(hsc2_te_goBP_ctrl)
+
+## Extract genes from certain gene ontology
+RetrosilencingGO_in_ctrl<-getRegionGeneAssociations(hsc2_te_goBP_ctrl, term_id = "GO:0010526") %>% as.data.frame()
+LeukocyteMediatedImmunityGO_in_alc<-getRegionGeneAssociations(hsc2_te_goBP_alc, term_id = "GO:0002703") %>% as.data.frame()
+
+pos_response_typeII_IFN_in_alc<-getRegionGeneAssociations(hsc2_te_goBP_alc, term_id = "GO:0060332") %>% as.data.frame()
+
+MHCII_hsc2_ctrl<-getRegionGeneAssociations(hsc2_te_goBP_ctrl, term_id = c("GO:0019886", "GO:0019885", "GO:0002399", "GO:0002503", "GO:0019882", "GO:0002396")) %>% as.data.frame()
+```
+
+## Which TE family and class contributes to the largest number of associated peaks in Leukocyte-Mediated Immunity enriched in Alcohol TE peaks in LT-HSC2?
+```{r}
+library(dplyr)
+
+df <-MHCII_hsc2_ctrl
+
+df_fixed <- df %>%
+  mutate(
+    annotated_genes = vapply(
+      annotated_genes,
+      function(x) as.character(x[[1]]),
+      character(1)
+    )
+  )
+
+df_fixed <- df_fixed %>%
+  mutate(
+    family = vapply(
+      family,
+      function(x) as.character(x[[1]]),
+      character(1)
+    )
+  )
+
+gene_te_family_distribution <- df_fixed %>%
+  dplyr::count(annotated_genes, family, name = "n_peaks") %>%
+  dplyr::group_by(annotated_genes) %>%
+  dplyr::mutate(
+    total_peaks = sum(n_peaks),
+    fraction = n_peaks / total_peaks
+  ) %>%
+  dplyr::ungroup()
+
+gene_te_class_distribution <- df_fixed %>%
+  dplyr::count(annotated_genes, name, name = "n_peaks") %>%
+  dplyr::group_by(annotated_genes) %>%
+  dplyr::mutate(
+    total_peaks = sum(n_peaks),
+    fraction = n_peaks / total_peaks
+  ) %>%
+  dplyr::ungroup()
+
+library(ggplot2)
+
+#which TE families are present and in what fraction?.
+p<-ggplot(gene_te_family_distribution,
+       aes(x = family, y = annotated_genes, fill = fraction)) +
+  geom_tile(color = "grey80") +
+  scale_fill_viridis_c(name = "Fraction") +
+  labs(
+    x = "TE family",
+    y = "Gene",
+    title = "TE family distribution per gene\n MHC II"
+  ) +
+  theme_classic() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+
+ggsave("TE_family_distribution_per_gene_Antigen_presentation_MHCII_terms_hsc2_ctrl.pdf", print(p), device=cairo_pdf,width = 5, height = 7, units = c("in"))
+
+# What are the most TE families constitute the Leukocyte-mediated immunity
+# Which TE families recur across genes in this GO term?”:
+p_family_geneset <- gene_te_family_distribution %>%
+  dplyr::distinct(annotated_genes, family) %>%
+  dplyr::count(family, name = "n_genes") %>%
+  dplyr::arrange(desc(n_genes)) %>%
+  ggplot(aes(x = reorder(family, n_genes), y = n_genes)) +
+  geom_col() +
+  coord_flip() +
+  labs(
+    x = "TE family",
+    y = "Number of genes",
+    title = "TE families associated with MHC II"
+  ) +
+  theme_classic()
+
+ggsave(
+  filename = "Antigen_presentation_MHCII_terms_hsc2_ctrl.pdf",
+  plot = p_family_geneset,
+  width = 7,
+  height = 5,
+  units = "in"
+)
+
+```
+
+## Function to plot TE that constitutes the enrichment of a certain pathway
+```{r}
+library(dplyr)
+library(ggplot2)
+library(tidyr)
+library(purrr)
+
+plot_te_family_per_gene <- function(
+  df,
+  go_label,
+  output_prefix = NULL,
+  save_plots = TRUE,
+  width_tile = 5,
+  height_tile = 7,
+  width_bar = 7,
+  height_bar = 5
+) {
+
+  # --- check necessary columns ---
+  stopifnot(
+    all(c("annotated_genes", "family", "name") %in% colnames(df))
+  )
+
+  # --- default output prefix ---
+  if (is.null(output_prefix)) {
+    output_prefix <- gsub(" ", "_", go_label)
+  }
+
+  # --- robustly flatten list-columns ---
+  df_fixed <- df %>%
+    mutate(
+      annotated_genes = map(annotated_genes, ~ unlist(.x, recursive = TRUE, use.names = FALSE)),
+      family = map(family, ~ unlist(.x, recursive = TRUE, use.names = FALSE))
+    ) %>%
+    unnest(annotated_genes) %>%
+    unnest(family) %>%
+    mutate(
+      annotated_genes = as.character(annotated_genes),
+      family = as.character(family)
+    )
+
+  # --- TE family distribution per gene ---
+  gene_te_family_distribution <- df_fixed %>%
+    count(annotated_genes, family, name = "n_peaks") %>%
+    group_by(annotated_genes) %>%
+    mutate(
+      total_peaks = sum(n_peaks),
+      fraction = n_peaks / total_peaks
+    ) %>%
+    ungroup()
+
+  # --- TE class distribution per gene (optional) ---
+  gene_te_class_distribution <- df_fixed %>%
+    count(annotated_genes, name, name = "n_peaks") %>%
+    group_by(annotated_genes) %>%
+    mutate(
+      total_peaks = sum(n_peaks),
+      fraction = n_peaks / total_peaks
+    ) %>%
+    ungroup()
+
+  # --- Plot 1: Tile plot ---
+  p_tile <- ggplot(
+    gene_te_family_distribution,
+    aes(x = family, y = annotated_genes, fill = fraction)
+  ) +
+    geom_tile(color = "grey80") +
+    scale_fill_viridis_c(name = "Fraction") +
+    labs(
+      x = "TE family",
+      y = "Gene",
+      title = paste0("TE family distribution per gene\n", go_label)
+    ) +
+    theme_classic() +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+  # --- Plot 2: Bar plot ---
+  p_bar <- gene_te_family_distribution %>%
+    distinct(annotated_genes, family) %>%
+    count(family, name = "n_genes") %>%
+    arrange(desc(n_genes)) %>%
+    ggplot(aes(x = reorder(family, n_genes), y = n_genes)) +
+    geom_col() +
+    coord_flip() +
+    labs(
+      x = "TE family",
+      y = "Number of genes",
+      title = paste0("TE families associated with ", tolower(go_label), " genes")
+    ) +
+    theme_classic()
+
+  # --- Save plots if requested ---
+  if (save_plots) {
+    ggsave(
+      filename = paste0(output_prefix, "_TE_family_distribution_per_gene.pdf"),
+      plot = p_tile,
+      device = cairo_pdf,
+      width = width_tile,
+      height = height_tile,
+      units = "in"
+    )
+
+    ggsave(
+      filename = paste0(output_prefix, "_TE_family_geneset.pdf"),
+      plot = p_bar,
+      width = width_bar,
+      height = height_bar,
+      units = "in"
+    )
+  }
+
+  # --- Return plots and data frames ---
+  return(list(
+    family_tile_plot = p_tile,
+    family_bar_plot = p_bar,
+    family_distribution_df = gene_te_family_distribution,
+    class_distribution_df = gene_te_class_distribution
+  ))
+}
+
+res <- plot_te_family_per_gene(
+  df = LeukocyteMediatedImmunityGO_in_alc,
+  go_label = "Leukocyte-mediated immunity GO"
+)
+
+# Access plots
+res$family_tile_plot
+res$family_bar_plot
+
+# Access processed data frames
+res$family_distribution_df
+res$class_distribution_df
+
+```
+
+#18 Perform GO using full rGREAT functions on TOTAL PEAKS (Alc and Ctrl HSCs)
+## GO on TOTAL PEAKS LT-HSC1
+```{r}
+library(msigdbr)
+library(rGREAT)
+library(org.Mm.eg.db)
+library(clusterProfiler)
+library(rrvgo)
+
+
+# ==========================
+# Hallmark enrichment
+# ==========================
+hsc1_total_hallmark_alc<-great(lthsc1_alcohol_peaks, gene_sets = hallmark_gene_sets, "mm10")
+hsc1_total_hallmark_ctrl<-great(lthsc1_control_peaks, gene_sets = hallmark_gene_sets, "mm10")
+
+#Extract the most  significant gene sets based on p_adjust and fold change
+selected_hsc1_total_hallmark_res_alc <- getEnrichmentTable(hsc1_total_hallmark_alc, min_region_hits=5) %>% 
+  dplyr::filter( gene_set_size <= 700) |> dplyr::filter(p_adjust <= 0.05 & fold_enrichment >= 2)
+
+selected_hsc1_total_hallmark_res_ctrl <- getEnrichmentTable(hsc1_total_hallmark_ctrl, min_region_hits=5) %>% 
+  dplyr::filter( gene_set_size <= 700) |> dplyr::filter(p_adjust <= 0.05 & fold_enrichment >= 2)
+
+# ==========================
+# Reactome enrichment
+# ==========================
+# Reactome
+
+# Get Reactome gene sets for mouse (mm10)
+#reactome_gene_sets <- msigdbr(species = "Mus musculus", category = "C2", subcategory = "CP:REACTOME")
+
+# Convert into list format for rGREAT
+#reactome_list <- split(reactome_gene_sets$gene_symbol, reactome_gene_sets$gs_name)
+
+# Flatten gene sets to Entrez IDs
+#reactome_list_entrez <- lapply(reactome_list, function(genes) {
+#  mapped <- bitr(genes, fromType="SYMBOL", toType="ENTREZID", OrgDb=org.Mm.eg.db)
+ # unique(mapped$ENTREZID)
+#})
+
+hsc1_total_reactome_alc <- great(lthsc1_alcohol_peaks, gene_sets = reactome_list_entrez, "mm10")
+hsc1_total_reactome_ctrl <- great(lthsc1_control_peaks, gene_sets = reactome_list_entrez, "mm10")
+
+#Extract the most  significant gene sets based on p_adjust and fold change
+selected_hsc1_total_reactome_res_alc <- getEnrichmentTable(hsc1_total_reactome_alc, min_region_hits=5) %>% 
+  dplyr::filter( gene_set_size <= 700) |> dplyr::filter(p_adjust <= 0.05 & fold_enrichment >= 2)
+
+selected_hsc1_total_reactome_res_ctrl <- getEnrichmentTable(hsc1_total_reactome_ctrl,  min_region_hits=5) %>% 
+  dplyr::filter( gene_set_size <= 700) |> dplyr::filter(p_adjust <= 0.05 & fold_enrichment >= 2)
+
+# ==========================
+# GOBP enrichment
+# ==========================
+#### GO BP ######
+hsc1_total_goBP_alc<-great(lthsc1_alcohol_peaks, gene_sets = "GO:BP", "mm10")
+hsc1_total_goBP_ctrl<-great(lthsc1_control_peaks, gene_sets = "GO:BP", "mm10")
+
+#Extract the most  significant gene sets based on p_adjust and fold change
+selected_hsc1_total_goBP_res_alc <- getEnrichmentTable(hsc1_total_goBP_alc, min_region_hits=5) %>% 
+  dplyr::filter(gene_set_size <= 700) |> dplyr::filter(p_adjust <= 0.05 & fold_enrichment >= 2)
+
+selected_hsc1_total_goBP_res_ctrl <- getEnrichmentTable(hsc1_total_goBP_ctrl, min_region_hits=5) %>% 
+  dplyr::filter(gene_set_size <= 700) |> dplyr::filter(p_adjust <= 0.05 & fold_enrichment >= 2)
+
+
+# Save the enrichment results
+library(openxlsx)
+write.xlsx(
+  list(
+    Hallmark_hsc1_total_alcohol = selected_hsc1_total_hallmark_res_alc,
+    Hallmark_hsc1_total_control = selected_hsc1_total_hallmark_res_ctrl,
+    Reactome_hsc1_total_alcohol = selected_hsc1_total_reactome_res_alc,
+    Reactome_hsc1_total_control = selected_hsc1_total_reactome_res_ctrl,
+    goBP_hsc1_total_alcohol = selected_hsc1_total_goBP_res_alc,
+    goBP_hsc1_total_control = selected_hsc1_total_goBP_res_ctrl
+  ),
+  file = "rGREAT_ORA_analysis_all.peaks_lt-hsc1.xlsx"
+)
+
+```
+
+## GO on TOTAL PEAKS LT-HSC2
+```{r}
+library(msigdbr)
+library(rGREAT)
+library(org.Mm.eg.db)
+library(clusterProfiler)
+library(rrvgo)
+library(dplyr)
+library(openxlsx)
+
+# ==========================
+# Hallmark enrichment
+# ==========================
+hsc2_total_hallmark_alc <- great(lthsc2_alcohol_peaks, gene_sets = hallmark_gene_sets, "mm10")
+hsc2_total_hallmark_ctrl <- great(lthsc2_control_peaks, gene_sets = hallmark_gene_sets, "mm10")
+
+# Extract significant gene sets
+selected_hsc2_total_hallmark_res_alc <- 
+  getEnrichmentTable(hsc2_total_hallmark_alc, min_region_hits = 5) %>%
+  dplyr::filter(gene_set_size <= 700) %>%
+  dplyr::filter(p_adjust <= 0.05 & fold_enrichment >= 2)
+
+selected_hsc2_total_hallmark_res_ctrl <- 
+  getEnrichmentTable(hsc2_total_hallmark_ctrl, min_region_hits = 5) %>%
+  dplyr::filter(gene_set_size <= 700) %>%
+  dplyr::filter(p_adjust <= 0.05 & fold_enrichment >= 2)
+
+# ==========================
+# Reactome enrichment
+# ==========================
+hsc2_total_reactome_alc <- great(lthsc2_alcohol_peaks, gene_sets = reactome_list_entrez, "mm10")
+hsc2_total_reactome_ctrl <- great(lthsc2_control_peaks, gene_sets = reactome_list_entrez, "mm10")
+
+selected_hsc2_total_reactome_res_alc <- 
+  getEnrichmentTable(hsc2_total_reactome_alc, min_region_hits = 5) %>%
+  dplyr::filter(gene_set_size <= 700) %>%
+  dplyr::filter(p_adjust <= 0.05 & fold_enrichment >= 2)
+
+selected_hsc2_total_reactome_res_ctrl <- 
+  getEnrichmentTable(hsc2_total_reactome_ctrl, min_region_hits = 5) %>%
+  dplyr::filter(gene_set_size <= 700) %>%
+  dplyr::filter(p_adjust <= 0.05 & fold_enrichment >= 2)
+
+# ==========================
+# GO BP enrichment
+# ==========================
+hsc2_total_goBP_alc <- great(lthsc2_alcohol_peaks, gene_sets = "GO:BP", "mm10")
+hsc2_total_goBP_ctrl <- great(lthsc2_control_peaks, gene_sets = "GO:BP", "mm10")
+
+selected_hsc2_total_goBP_res_alc <- 
+  getEnrichmentTable(hsc2_total_goBP_alc, min_region_hits = 5) %>%
+  dplyr::filter(gene_set_size <= 700) %>%
+  dplyr::filter(p_adjust <= 0.05 & fold_enrichment >= 2)
+
+selected_hsc2_total_goBP_res_ctrl <- 
+  getEnrichmentTable(hsc2_total_goBP_ctrl, min_region_hits = 5) %>%
+  dplyr::filter(gene_set_size <= 700) %>%
+  dplyr::filter(p_adjust <= 0.05 & fold_enrichment >= 2)
+
+# ==========================
+# Save results
+# ==========================
+write.xlsx(
+  list(
+    Hallmark_hsc2_total_alcohol = selected_hsc2_total_hallmark_res_alc,
+    Hallmark_hsc2_total_control = selected_hsc2_total_hallmark_res_ctrl,
+    Reactome_hsc2_total_alcohol = selected_hsc2_total_reactome_res_alc,
+    Reactome_hsc2_total_control = selected_hsc2_total_reactome_res_ctrl,
+    goBP_hsc2_total_alcohol = selected_hsc2_total_goBP_res_alc,
+    goBP_hsc2_total_control = selected_hsc2_total_goBP_res_ctrl
+  ),
+  file = "rGREAT_ORA_analysis_all.peaks_lt-hsc2.xlsx"
+)
+```
+
+## Perform the Semantic Reduction of GO terms for lthsc1 ctrl goBP
+```{r}
+res_total_hsc1_ctrl_go <- reduce_GO_redundancy(
+  go_table = selected_hsc1_total_goBP_res_ctrl
+)
+
+rep_table_hsc1.total.peaks_ctrl <- res_total_hsc1_ctrl_go$rep_table
+```
+
+## Perform the Semantic Reduction of GO terms for lthsc1 alc goBP
+```{r}
+res_total_hsc1_alc_go <- reduce_GO_redundancy(
+  go_table = selected_hsc1_total_goBP_res_alc
+)
+
+rep_table_hsc1.total.peaks_alc <- res_total_hsc1_alc_go$rep_table
+
+```
+
+## Perform the Semantic Reduction of GO terms for lthsc2 ctrl goBP
+```{r}
+res_total_hsc2_ctrl_go <- reduce_GO_redundancy(
+  go_table = selected_hsc2_total_goBP_res_ctrl
+)
+
+rep_table_hsc2.total.peaks_ctrl <- res_total_hsc2_ctrl_go$rep_table
+```
+
+
+## Perform the Semantic Reduction of GO terms for lthsc2 alcohol goBP
+```{r}
+res_total_hsc2_alc_go <- reduce_GO_redundancy(
+  go_table = selected_hsc2_total_goBP_res_alc
+)
+
+rep_table_hsc2.total.peaks_alc <- res_total_hsc2_alc_go$rep_table
+
+```
+
+### Compile the enrichment results into Excel table
+```{r}
+# Save the enrichment results
+library(openxlsx)
+write.xlsx(
+  list(
+    goBP_hsc1_total.peaks_control = rep_table_hsc1.total.peaks_ctrl,
+    goBP_hsc1_total.peaks_alcohol = rep_table_hsc1.total.peaks_alc,
+    goBP_hsc2_total.peaks_control = rep_table_hsc2.total.peaks_ctrl,
+    goBP_hsc2_total.peaks_alcohol = rep_table_hsc2.total.peaks_alc
+  ),
+  file = "rGREAT_goBP_reduced_semantic_lthsc1-lthsc2.total.peaks.xlsx"
+)
+
+```
+
+Since there are several goBP terms are both enriched in the alcohol and control peaks, I want to quantify how many were overlap and unique terms for both conditions.
+## Getting the overlap and unique Terms
+```{r}
+compare_GO_terms <- function(ctrl_table, alc_table, id_col = "id") {
+  
+  # Extract GO IDs
+  ctrl_terms <- ctrl_table[[id_col]]
+  alc_terms  <- alc_table[[id_col]]
+  
+  # Shared and unique terms
+  shared_terms <- intersect(ctrl_terms, alc_terms)
+  ctrl_only    <- setdiff(ctrl_terms, alc_terms)
+  alc_only     <- setdiff(alc_terms, ctrl_terms)
+  
+  # Merge tables for shared terms to compare fold enrichment
+  merged <- merge(
+    ctrl_table,
+    alc_table,
+    by = id_col,
+    suffixes = c("_ctrl", "_alc")
+  )
+  
+  # Compute delta fold enrichment
+  merged$delta_FE <- merged$fold_enrichment_alc - merged$fold_enrichment_ctrl
+  
+  # Return results as a list
+  return(list(
+    shared_terms = shared_terms,
+    ctrl_only    = ctrl_only,
+    alc_only     = alc_only,
+    merged_FE    = merged
+  ))
+}
+
+
+res_hsc1.total.peaks.overlap <- compare_GO_terms(
+  rep_table_hsc1.total.peaks_ctrl,
+  rep_table_hsc1.total.peaks_alc
+)
+
+res_hsc2.total.peaks.overlap <- compare_GO_terms(
+  rep_table_hsc2.total.peaks_ctrl,
+  rep_table_hsc2.total.peaks_alc
+)
+
+```
+
+## Ploting GO results in faceted dotplots
+```{r}
+library(dplyr)
+library(ggplot2)
+
+# Create a new plotting dataframe
+plot_go.total.peaks <- bind_rows(
+  rep_table_hsc1.total.peaks_ctrl %>% mutate(HSC = "HSC1", Condition = "Control"),
+  rep_table_hsc1.total.peaks_alc  %>% mutate(HSC = "HSC1", Condition = "Alcohol"),
+  rep_table_hsc2.total.peaks_ctrl %>% mutate(HSC = "HSC2", Condition = "Control"),
+  rep_table_hsc2.total.peaks_alc  %>% mutate(HSC = "HSC2", Condition = "Alcohol")
+) %>%
+  mutate(logFDR = -log10(p_adjust))  # use p_adjust instead of FDR
+
+plot_go.total.peaks <- plot_go.total.peaks %>% mutate(GeneRatio = observed_gene_hits/gene_set_size) %>%
+  mutate(
+    Condition = factor(Condition, levels = c("Control", "Alcohol")),
+    HSC = factor(HSC, levels = c("HSC1", "HSC2"))
+  )
+
+hsc1.total_alc_go <- c("positive regulation of transcription of nucleolar large rRNA by RNA polymerase", "positive regulation of mitochondrial membrane permeability", "regulation of interleukin-1-mediated signaling pathway", "G1 to G0 transition", "positive regulation of cytokine production involved in inflammatory response", "respiratory burst involved in inflammatory response", "negative regulation of cell-cell adhesion mediated by cadherin", "negative regulation of oxidative phosphorylation", "deoxyadenosine metabolic process"
+)
+
+hsc1.total_ctrl_go <- c("antigen processing and presentation of exogenous peptide antigen via MHC class II", "interleukin-4-mediated signaling pathway", "positive regulation of MHC class I biosynthetic process", "positive regulation of hemoglobin biosynthetic process", "positive regulation of MHC class II biosynthetic process", ""  
+)
+
+hsc2.total_alc_go <- c("complement receptor mediated signaling pathway",
+  "positive regulation of response to type II interferon", "positive regulation of cell killing", "regulation of oxidative phosphorylation", "negative regulation of RIG-I signaling pathway"
+)
+
+hsc2.total_ctrl_go <- c(
+"antigen processing and presentation of exogenous peptide antigen via MHC class II", "protein folding", "negative regulation of CD8-positive, alpha-beta T cell activation", "negative regulation of transcription by RNA polymerase III"  
+)
+
+go_terms_to_plot.total.peaks <- c(hsc1.total_alc_go, hsc1.total_ctrl_go, hsc2.total_alc_go, hsc2.total_ctrl_go)
+  
+
+#top5_per_group <- plot_go.total.peaks %>%
+ # group_by(HSC, Condition) %>%
+  #dplyr::arrange(p_adjust, .by_group = TRUE) %>%
+  #slice_head(n = 25) %>%
+  #ungroup()
+
+plot_go.total.peaks_final <- plot_go.total.peaks%>%
+  filter(description %in% go_terms_to_plot.total.peaks)
+
+
+# Select top GO terms per HSC x Condition
+top_plot_go <- plot_go %>%
+  group_by(HSC, Condition) %>%
+  slice_min(order_by = p_adjust, n = 15) %>%  # top 15 by adjusted p-value
+  ungroup()
+
+
+# Generate dotplot
+q.total.peaks <-ggplot(plot_go.total.peaks_final, aes(x = Condition, y = reorder(description, logFDR),
+                        size = logFDR, color = fold_enrichment)) +
+  geom_point() +
+  facet_wrap(~HSC, scales = "free_y") +
+  scale_color_viridis_c(option = "D") +
+  theme_bw() +
+  theme(
+    axis.text.y = element_text(size = 8),
+    strip.text = element_text(face = "bold"),
+    axis.title.y = element_blank()
+  ) +
+  labs(
+    color = "Fold Enrichment",
+    size = "-log10(FDR)",
+    title = "GO Biological Process on Total Peaks"
+  )
+
+ggsave("GO_Biological_Process_on_Total_Peaks.pdf", plot = q.total.peaks, width = 12, height = 5)
+```
+
+#19 Combining GO results from Total Peaks and TE peaks into a single datafram
+```{r}
+GO_all.compiled.results <- bind_rows(
+  plot_go.total.peaks %>% mutate(Source = "Total Peaks"),
+  plot_go  %>% mutate(Source = "TE Peaks")
+)
+```
+
+```{r}
+GO_all.compiled.results %>%
+  dplyr::filter(HSC == "HSC2") %>%
+  dplyr::filter(Condition == "Alcohol")
+
+ComplexUpset::upset(
+  GO_all.compiled.results,
+  intersect = c("TE", "nonTE"),
+  name = "Pathway enrichment",
+  base_annotations = list(
+    'Number of Pathways' = intersection_size()
+  )
+) + ggtitle("Pathway Overlap: Total Peaks vs TE Peaks (LT-HSC2)")
+
+print(upsetplot_hsc2)
+
+```
+
+
+
+# Softwares
+```{r}
+session_info()
+```
+

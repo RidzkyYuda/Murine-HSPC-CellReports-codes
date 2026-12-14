@@ -1,0 +1,120 @@
+---
+title: "ATAC Preprocessing"
+date: 2025-06-18
+creator: RYuda
+output: html_notebook
+---
+
+
+#1 Package activation
+```{r}
+library(ArchR)
+set.seed(1)
+```
+
+#2 Create working directory
+```{r}
+setwd("~/scratch4-mjung9/ryuda1/RY35_scATAC-seq_Analysis/ATAC_preprocessing_2025-06-18_NEW//")
+```
+
+#3 To do everytime before running the R session
+```{r}
+addArchRLocking(locking = TRUE) # this setting should be make as TRUE to avoid subthreading that cause long runtime for arrow file generation 
+## Setting ArchRLocking to TRUE.
+addArchRThreads(threads = 30) # set default number of threads
+
+```
+
+#4 Set the genome to be used
+```{r}
+# based on the Cell Ranger output web summary, the reference genome used was mouse mm10
+#genome version must match the genome version that was used for alignment
+addArchRGenome("mm10")
+```
+
+#5 Create ArchR arrow files from 10X CellRanger ATAC
+```{r}
+library(parallel)
+#inputFiles <- getTutorialData("Hematopoiesis") # get Fragment files
+inputFiles <-c("~/scratch4-mjung9/ryuda1/241126_RYud/RY41_ATAC/outs/fragments.tsv.gz", "~/scratch4-mjung9/ryuda1/241126_RYud/RY46_ATAC/outs/fragments.tsv.gz")
+
+names(inputFiles) <- c("RY41","RY46")
+
+# generating ArrowFiles. It took 45-50 minutes for 2 samples using 30 cores compute cluster node (4GB/core)
+ArrowFiles<- createArrowFiles(
+  inputFiles = inputFiles,
+  sampleNames = names(inputFiles),
+  minTSS = 4, # Dont set this too high because you can always increase later,
+  minFrags = 1000,
+  addTileMat = TRUE,
+  addGeneScoreMat = TRUE,
+  force = TRUE
+)
+
+ArrowFiles
+```
+
+
+#7 Identify doublets by using doubScores
+```{r}
+doubScores<- addDoubletScores(
+    input = ArrowFiles,
+    k = 10, #Refers to how many cells near a "pseudo-doublet" to count.
+    knnMethod = "UMAP", #Refers to the embedding to use for nearest neighbor search with doublet projection.
+    LSIMethod = 1
+)
+```
+
+# Create ArchR Project
+```{r}
+# 
+proj_hema<- ArchRProject(
+  ArrowFiles = ArrowFiles,
+  outputDirectory = "HemaProject", # relative to working directory
+  copyArrows = TRUE # This is recommended so that you maintain an unaltered copy for later usage
+)
+
+```
+
+
+#8 Plot QC metrics for TSS and Fragments
+```{r}
+# TSS and nFragment quality metrics
+plotQC <- plotGroups(
+  ArchRProj = proj_hema,
+  groupBy = "Sample", 
+  colorBy = "cellColData",
+  name = c("TSSEnrichment", "nFrags")
+)
+plotQC
+
+# Fragment size distribution metrics
+plotFragDist<- plotFragmentSizes(ArchRProj = proj_hema)
+plotFragDist
+
+# TSS enrichment profiles
+TSSenrichmentplot<- plotTSSEnrichment(ArchRProj = proj_hema)
+TSSenrichmentplot
+
+```
+
+```{r}
+# plot QC metrics as PDF files
+plotPDF(plotQC, plotFragDist, TSSenrichmentplot, name = "QC-Sample-FragSizes-TSSProfile_before_doublet_removal-2025-06-18.pdf", ArchRProj = proj_hema, addDOC = FALSE, width = 5, height = 5)
+## Plotting Ggplot!
+```
+
+# save into a new directory to avoid overwriting the first projetc directory
+```{r}
+proj_hema<-saveArchRProject(proj_hema, outputDirectory='hema_proj_before_doublet_filtering', load=T)
+```
+
+```{r}
+proj_hema2<-filterDoublets(proj_hema)
+```
+
+
+```{r}
+session_info()
+```
+

@@ -1,0 +1,324 @@
+```{r}
+if (!require("BiocManager", quietly = TRUE))
+    install.packages("BiocManager")
+
+BiocManager::install("GenomicRanges")
+```
+
+
+```{r}
+#12 TE peaks overlap with published H3K27Ac,H3K4me1, H3K4me3, H3K27me3 in aged HSC data
+```{r}
+library(GenomicRanges)
+library(EnrichedHeatmap)
+library(circlize)
+
+# 1. Load GRanges and filter out nonTE
+te_peaks_lthsc2_gr <- GRanges(
+  seqnames   = lthsc2_alcohol_all_peaks_Df$seqnames,
+  ranges     = IRanges(start = lthsc2_alcohol_all_peaks_Df$start, end = lthsc2_alcohol_all_peaks_Df$end),
+  strand     = lthsc2_alcohol_all_peaks_Df$strand,
+  name       = lthsc2_alcohol_all_peaks_Df$name,
+  family     = lthsc2_alcohol_all_peaks_Df$family,
+  annotation = lthsc2_alcohol_all_peaks_Df$annotation
+)
+
+te_subset <- te_peaks_lthsc2_gr[te_peaks_lthsc2_gr$name != "nonTE"]
+
+# 2. Force width to 1 at exact center
+target_points <- resize(te_subset, width = 1, fix = "center")
+
+# 3. Define file paths
+dir_cutntag <- "Iwama.H3K4me1.H3K27Ac.CUTnTag"
+bw_k27ac    <- file.path(dir_cutntag, "GSM5723336_AgedHSC_K27ac.bw")
+bw_k4me1    <- file.path(dir_cutntag, "GSM5723335_A_K4me1.bw")
+
+dir_chipseq <- "Iwama.ChiPseq.K4me3.K27me3"
+bw_k27me3_1 <- file.path(dir_chipseq, "GSM4954700_Aged_HSC_K27me3_1.bw")
+bw_k27me3_2 <- file.path(dir_chipseq, "GSM4954702_Aged_HSC_K27me3_2.bw")
+bw_k4me3_1  <- file.path(dir_chipseq, "GSM4954710_Aged_HSC_K4me3_1.bw")
+bw_k4me3_2  <- file.path(dir_chipseq, "GSM4954711_Aged_HSC_K4me3_2.bw")
+
+# Import BigWig files as GRanges objects
+sig_k27ac    <- import(bw_k27ac, format = "BigWig")
+sig_k4me1    <- import(bw_k4me1, format = "BigWig")
+sig_k27me3_1 <- import(bw_k27me3_1, format = "BigWig")
+sig_k27me3_2 <- import(bw_k27me3_2, format = "BigWig")
+sig_k4me3_1  <- import(bw_k4me3_1, format = "BigWig")
+sig_k4me3_2  <- import(bw_k4me3_2, format = "BigWig")
+
+# 4. Generate matrices using value_column = "score"
+mat_aged_k27ac <- normalizeToMatrix(
+  sig_k27ac, target_points, value_column = "score", 
+  extend = 3000, mean_mode = "w0", smooth = FALSE, target_ratio = 0
+)
+
+mat_aged_k4me1 <- normalizeToMatrix(
+  sig_k4me1, target_points, value_column = "score", 
+  extend = 3000, mean_mode = "w0", smooth = FALSE, target_ratio = 0
+)
+
+mat_k27me3_1 <- normalizeToMatrix(
+  sig_k27me3_1, target_points, value_column = "score", 
+  extend = 3000, mean_mode = "w0", smooth = FALSE, target_ratio = 0
+)
+mat_k27me3_2 <- normalizeToMatrix(
+  sig_k27me3_2, target_points, value_column = "score", 
+  extend = 3000, mean_mode = "w0", smooth = FALSE, target_ratio = 0
+)
+
+mat_k4me3_1 <- normalizeToMatrix(
+  sig_k4me3_1, target_points, value_column = "score", 
+  extend = 3000, mean_mode = "w0", smooth = FALSE, target_ratio = 0
+)
+mat_k4me3_2 <- normalizeToMatrix(
+  sig_k4me3_2, target_points, value_column = "score", 
+  extend = 3000, mean_mode = "w0", smooth = FALSE, target_ratio = 0
+)
+
+# Average biological replicates
+mat_aged_k27me3 <- (mat_k27me3_1 + mat_k27me3_2) / 2
+attributes(mat_aged_k27me3) <- attributes(mat_k27me3_1)
+
+mat_aged_k4me3  <- (mat_k4me3_1 + mat_k4me3_2) / 2
+attributes(mat_aged_k4me3) <- attributes(mat_k4me3_1)
+
+# 5. Cap extreme outliers (at 98th percentile) across all 4 marks
+q_k27ac  <- quantile(mat_aged_k27ac,  0.98, na.rm = TRUE)
+q_k4me1  <- quantile(mat_aged_k4me1,  0.98, na.rm = TRUE)
+q_k4me3  <- quantile(mat_aged_k4me3,  0.98, na.rm = TRUE)
+q_k27me3 <- quantile(mat_aged_k27me3, 0.98, na.rm = TRUE)
+
+mat_aged_k27ac[mat_aged_k27ac > q_k27ac]   <- q_k27ac
+mat_aged_k4me1[mat_aged_k4me1 > q_k4me1]   <- q_k4me1
+mat_aged_k4me3[mat_aged_k4me3 > q_k4me3]   <- q_k4me3
+mat_aged_k27me3[mat_aged_k27me3 > q_k27me3] <- q_k27me3
+
+# 6. Sort rows by active enhancer mark (H3K27ac)
+row_order <- order(rowSums(mat_aged_k27ac), decreasing = TRUE)
+
+# 7. Define custom color mappings
+col_k27ac  <- colorRamp2(c(0, q_k27ac),  c("white", "red"))
+col_k4me1  <- colorRamp2(c(0, q_k4me1),  c("white", "blue"))
+col_k4me3  <- colorRamp2(c(0, q_k4me3),  c("white", "forestgreen"))
+col_k27me3 <- colorRamp2(c(0, q_k27me3), c("white", "purple"))
+
+# 8. Construct Heatmaps
+ht_k27ac <- EnrichedHeatmap(
+  mat_aged_k27ac, col = col_k27ac, name = "Aged H3K27ac",
+  top_annotation = HeatmapAnnotation(line = anno_enriched(col = "red")),
+  axis_name = c("-3kb", "Center", "+3kb"), row_order = row_order
+)
+
+ht_k4me1 <- EnrichedHeatmap(
+  mat_aged_k4me1, col = col_k4me1, name = "Aged H3K4me1",
+  top_annotation = HeatmapAnnotation(line = anno_enriched(col = "blue")),
+  axis_name = c("-3kb", "Center", "+3kb"), row_order = row_order
+)
+
+ht_k4me3 <- EnrichedHeatmap(
+  mat_aged_k4me3, col = col_k4me3, name = "Aged H3K4me3",
+  top_annotation = HeatmapAnnotation(line = anno_enriched(col = "forestgreen")),
+  axis_name = c("-3kb", "Center", "+3kb"), row_order = row_order
+)
+
+ht_k27me3 <- EnrichedHeatmap(
+  mat_aged_k27me3, col = col_k27me3, name = "Aged H3K27me3",
+  top_annotation = HeatmapAnnotation(line = anno_enriched(col = "purple")),
+  axis_name = c("-3kb", "Center", "+3kb"), row_order = row_order
+)
+
+# 9. Export 4-Panel Figure to PDF
+pdf("aged_histone_4marks_te_heatmap.pdf", width = 14, height = 7)
+draw(ht_k27ac + ht_k4me1 + ht_k4me3 + ht_k27me3, ht_gap = unit(5, "mm"))
+dev.off()
+```
+
+## bivalent promoters
+```{r}
+library(EnrichedHeatmap)
+library(circlize)
+library(rtracklayer)
+
+# 1. Define high-enrichment thresholds for H3K4me3 and H3K27me3 (75th percentile)
+k4me3_thresh  <- quantile(rowMeans(mat_aged_k4me3),  0.75, na.rm = TRUE)
+k27me3_thresh <- quantile(rowMeans(mat_aged_k27me3), 0.75, na.rm = TRUE)
+
+# 2. Identify TE rows that are bivalent (high H3K4me3 AND high H3K27me3)
+bivalent_idx <- which(
+  rowMeans(mat_aged_k4me3) >= k4me3_thresh & 
+  rowMeans(mat_aged_k27me3) >= k27me3_thresh
+)
+
+# Create a grouping factor for heatmap splitting
+te_chromatin_state <- ifelse(seq_along(target_points) %in% bivalent_idx, "Bivalent", "Other")
+
+# 3. Plot 4-Panel Heatmap Split by Chromatin State (Bivalent vs Other)
+pdf("aged_histone_bivalent_tes_heatmap.pdf", width = 14, height = 8)
+
+draw(
+  ht_k27ac + ht_k4me1 + ht_k4me3 + ht_k27me3,
+  split = te_chromatin_state,
+  ht_gap = unit(5, "mm")
+)
+
+dev.off()
+
+# 4. Export Bivalent TE coordinates for motif or gene mapping
+bivalent_tes_gr <- te_subset[bivalent_idx]
+export.bed(bivalent_tes_gr, con = "bivalent_TEs_aged_HSC.bed")
+
+cat("Identified", length(bivalent_tes_gr), "bivalent TE candidate loci.\n")
+```
+
+# Testing whether TE or non-TE OCRs have significant overlap with certain histone marks
+```{r}
+# ---- 13. Fisher exact tests: TE vs non-TE open chromatin x histone mark ----
+library(GenomicRanges)
+library(rtracklayer)
+
+# 1. ALL ATAC peaks (TE + nonTE) as the testing universe
+all_gr <- GRanges(
+  seqnames = lthsc2_alcohol_all_peaks_Df$seqnames,
+  ranges   = IRanges(lthsc2_alcohol_all_peaks_Df$start, lthsc2_alcohol_all_peaks_Df$end),
+  name     = lthsc2_alcohol_all_peaks_Df$name
+)
+is_te <- all_gr$name != "nonTE"
+win   <- resize(resize(all_gr, 1, fix = "center"), 2000, fix = "center")  # +/-1 kb
+
+# 2. Mean signal per window (seqlevels must match the bigWig, e.g. "chr1")
+win_score <- function(sig, gr) {
+  cov <- coverage(sig, weight = "score")
+  stopifnot(all(seqlevels(gr) %in% names(cov)))
+  seqlevels(gr)  <- names(cov)
+  seqinfo(gr)    <- seqinfo(sig)[names(cov)]
+  gr <- trim(gr)
+  binnedAverage(gr, cov, "s")$s
+}
+
+# 3. Genome-wide tiles to set an unbiased threshold per mark
+tiles_for <- function(sig) {
+  tileGenome(seqlengths(sig), tilewidth = 2000, cut.last.tile.in.chrom = TRUE)
+}
+tile_score <- function(sig) win_score(sig, tiles_for(sig))
+
+marks <- list(
+  H3K27ac  = list(sig_k27ac),
+  H3K4me1  = list(sig_k4me1),
+  H3K4me3  = list(sig_k4me3_1,  sig_k4me3_2),
+  H3K27me3 = list(sig_k27me3_1, sig_k27me3_2)
+)
+
+# per-peak and per-tile scores (replicates averaged)
+peak_sc <- lapply(marks, function(l) rowMeans(sapply(l, win_score, gr = win)))
+tile_sc <- lapply(marks, function(l) rowMeans(sapply(l, tile_score)))
+
+# 4. Fisher test helper
+fisher_te <- function(marked, is_te, label, q) {
+  tab <- table(TE = factor(is_te, c(TRUE, FALSE)),
+               Marked = factor(marked, c(TRUE, FALSE)))
+  ft <- fisher.test(tab)
+  data.frame(
+    mark = label, threshold_pct = q,
+    TE_marked = tab[1, 1], TE_total = sum(tab[1, ]),
+    nonTE_marked = tab[2, 1], nonTE_total = sum(tab[2, ]),
+    pct_TE = 100 * tab[1, 1] / sum(tab[1, ]),
+    pct_nonTE = 100 * tab[2, 1] / sum(tab[2, ]),
+    odds_ratio = unname(ft$estimate),
+    CI_low = ft$conf.int[1], CI_high = ft$conf.int[2],
+    p_value = ft$p.value
+  )
+}
+
+# 5. Run across thresholds, single marks + bivalent
+res <- list()
+for (q in c(0.80, 0.90, 0.95)) {
+  mk <- lapply(names(marks), function(m)
+    peak_sc[[m]] >= quantile(tile_sc[[m]], q, na.rm = TRUE))
+  names(mk) <- names(marks)
+  mk$Bivalent <- mk$H3K4me3 & mk$H3K27me3
+
+  for (m in names(mk))
+    res[[paste(m, q)]] <- fisher_te(mk[[m]], is_te, m, q * 100)
+}
+res_df <- do.call(rbind, res)
+res_df$padj_BH <- p.adjust(res_df$p_value, method = "BH")
+rownames(res_df) <- NULL
+print(res_df, digits = 3)
+
+# 6. Save
+writexl::write_xlsx(res_df, "TE_histone_overlap_fisher.xlsx")
+```
+
+# To test whether the TE-overlaping OCR is significant in the heatmap
+```{r}
+fisher_vs_genome <- function(m, q, which_te = TRUE, label) {
+  thr <- quantile(tile_sc[[m]], q, na.rm = TRUE)
+  sel <- if (which_te) is_te else !is_te
+  a  <- sum(peak_sc[[m]][sel] >= thr, na.rm = TRUE); n1 <- sum(sel)
+  b  <- sum(tile_sc[[m]] >= thr, na.rm = TRUE);      n2 <- sum(!is.na(tile_sc[[m]]))
+  ft <- fisher.test(matrix(c(a, n1 - a, b, n2 - b), 2, byrow = TRUE))
+  data.frame(mark = m, set = label, threshold_pct = q * 100,
+             pct_peaks = 100 * a / n1, pct_genome = 100 * b / n2,
+             odds_ratio = unname(ft$estimate),
+             CI_low = ft$conf.int[1], CI_high = ft$conf.int[2],
+             p_value = ft$p.value)
+}
+
+res_g <- do.call(rbind, lapply(c(0.80, 0.90, 0.95), function(q)
+  do.call(rbind, lapply(names(marks), function(m)
+    rbind(fisher_vs_genome(m, q, TRUE,  "TE OCRs"),
+          fisher_vs_genome(m, q, FALSE, "non-TE OCRs"))))))
+res_g$padj_BH <- p.adjust(res_g$p_value, "BH")
+print(res_g, digits = 3)
+
+res_g_TEonly<-dplyr::filter()
+
+stopifnot(exists("is_te"), exists("res_g"),
+          all(c("set","threshold_pct","pct_peaks","pct_genome",
+                "odds_ratio","CI_low","CI_high","p_value") %in% names(res_g)))
+
+n_te <- sum(is_te)
+
+te90 <- res_g |>
+  dplyr::filter(set == "TE OCRs", threshold_pct == 90) |>
+  dplyr::mutate(
+    mark = factor(mark, levels = c("H3K27ac","H3K4me1","H3K4me3","H3K27me3")),
+    n_TE_OCRs = n_te,
+    n_TE_marked = round(pct_peaks / 100 * n_te),
+    padj_BH_4tests = p.adjust(p_value, method = "BH")
+  ) |>
+  dplyr::arrange(mark) |>
+  dplyr::transmute(
+    Mark                 = mark,
+    `TE OCRs (n)`        = n_TE_OCRs,
+    `TE OCRs marked (n)` = n_TE_marked,
+    `% TE OCRs marked`   = round(pct_peaks, 1),
+    `% genome baseline`  = round(pct_genome, 1),
+    `Odds ratio`         = round(odds_ratio, 2),
+    `95% CI`             = sprintf("%.2f-%.2f", CI_low, CI_high),
+    `p-value`            = signif(p_value, 3),
+    `padj (BH)`          = signif(padj_BH_4tests, 3)
+  )
+
+print(as.data.frame(te90), row.names = FALSE)
+
+# Main table (TE OCRs, 90th percentile only)
+writexl::write_xlsx(te90, "Table_TE_OCR_histone_90pct.xlsx")
+
+# Full supplementary record (all marks, thresholds, TE and non-TE)
+writexl::write_xlsx(res_g, "TableS_TE_histone_Fisher_all.xlsx")
+```
+
+Results
+"Mapping TE-overlapping OCRs against published aged HSC histone profiles (Itokawa et al., 2022) revealed significant colocalization with H3K27ac (44% of TE OCRs vs. 10% of genome-wide windows; OR = 7.0, 95% CI 6.3–7.8) and H3K4me1 (61% vs. 10%; OR = 14.0, 95% CI 12.5–15.7; Fisher's exact test, BH-adjusted p < 0.001 for both), whereas H3K4me3 was only weakly enriched (14%; OR = 1.5, 95% CI 1.3–1.7) and H3K27me3 was depleted (6.6%; OR = 0.63, 95% CI 0.50–0.79) (Figure 5I, Table S#). Results were robust to the signal threshold used (80th–95th percentile; Table S#)."
+
+
+
+# session informarion
+```{r}
+session_info()
+```
+
+```
+

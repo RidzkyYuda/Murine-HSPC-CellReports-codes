@@ -1,0 +1,2046 @@
+---
+title: "RY35 scATAC preprocessing"
+date: "2025-06-18"
+creator: RYuda
+output:
+  pdf_document: default
+  html_notebook: default
+  html_document:
+    df_print: paged
+---
+
+```{r}
+#install.packages("viridis")
+```
+
+
+
+#1 Package activation
+```{r}
+library(ArchR)
+set.seed(1)
+```
+
+#2 Create working directory
+```{r}
+#dir.create(path = "./RY35_scATAC_ArchR_Preprocessing-2025-06-17", showWarnings = FALSE)
+setwd("~/scratch4-mjung9/ryuda1/RY35_scATAC-seq_Analysis/ATAC_preprocessing_2025-06-18/")
+```
+#3 To do everytime before running the R session
+```{r}
+addArchRLocking(locking = TRUE) # this setting should be make as TRUE to avoid subthreading that cause long runtime for arrow file generation 
+## Setting ArchRLocking to TRUE.
+addArchRThreads(threads = 1) # set default number of threads
+library(parallel)
+
+```
+
+#------- R function for manual filtering and qc assesment
+```{r}
+# Visualize UMAP after filtering
+plot_qc_umap <- function(proj, by = c("DoubletEnrichment", "TSSEnrichment", "nFrags", "Sample")) {
+  for (meta in by) {
+    print(
+      plotEmbedding(
+        ArchRProj = proj,
+        colorBy = "cellColData",
+        name = meta,
+        embedding = "UMAP",
+        
+      )
+    )
+  }
+}
+
+# Summarize retained cell *counts* and *fractions* across thresholds
+summarize_doublet_thresholds <- function(proj, max_thresh = 5) {
+  if (is.null(proj) || is.null(proj@cellColData)) {
+    stop("Input ArchR project is NULL or has no cellColData.")
+  }
+  dr_df <- as.data.frame(proj@cellColData)
+  if (!"DoubletEnrichment" %in% colnames(dr_df) || !"Sample" %in% colnames(dr_df)) {
+    stop("DoubletEnrichment or Sample column missing in cellColData.")
+  }
+  results <- lapply(1:max_thresh, function(thresh) {
+    col <- paste0("below_", thresh)
+    dr_df[[col]] <- dr_df$DoubletEnrichment < thresh
+    dr_df %>%
+      dplyr::group_by(Sample) %>%
+      dplyr::summarise(
+        retained = sum(.data[[col]], na.rm = TRUE),
+        total = dplyr::n(),
+        fraction = retained / total,
+        threshold = thresh,
+        .groups = "drop"
+      ) %>%
+      dplyr::select(Sample, retained, total, fraction, threshold)
+  })
+  do.call(rbind, results)
+}
+
+# Re-run UMAP after filtering
+rerun_umap <- function(proj, dims = 1:30) {
+  proj <- addIterativeLSI(
+    ArchRProj = proj,
+    useMatrix = "TileMatrix",
+    name = "IterativeLSI",
+    iterations = 2,
+    clusterParams = list(resolution = 0.2, sampleCells = 10000, n.start = 10),
+    varFeatures = 25000,
+    dimsToUse = dims,
+    force = T
+  )
+  proj <- addUMAP(
+    ArchRProj = proj,
+    reducedDims = "IterativeLSI",
+    force = T
+  )
+  return(proj)
+}
+
+# Save ArchR Project to disk
+save_filtered_project <- function(proj, output_dir = "FilteredProject", overwrite = TRUE) {
+  saveArchRProject(
+    ArchRProj = proj,
+    outputDirectory = output_dir,
+    overwrite = overwrite
+  )
+}
+
+# Wrapper: summarize number and percent of filtered cells
+summarize_filtering_effect <- function(proj_before, proj_after) {
+  n_before <- nCells(proj_before)
+  n_after <- nCells(proj_after)
+  message(sprintf("Filtered %d cells (%.2f%%)", n_before - n_after, 100 * (n_before - n_after) / n_before))
+  list(
+    cells_before = n_before,
+    cells_after = n_after,
+    per_sample_before = table(proj_before$Sample),
+    per_sample_after = table(proj_after$Sample)
+  )
+}
+
+# Wrapper: plot DoubletEnrichment histogram
+plot_doublet_histogram <- function(proj) {
+  df <- as.data.frame(proj@cellColData)
+  ggplot(df, aes(x = DoubletEnrichment)) +
+    geom_histogram(bins = 100) +
+    theme_minimal()
+}
+
+# Wrapper: TSS enrichment and nFrags QC plots
+plot_qc_metrics <- function(proj) {
+  plotGroups(
+    ArchRProj = proj,
+    groupBy = "Sample",
+    colorBy = "cellColData",
+    name = c("TSSEnrichment", "nFrags")
+  )
+}
+
+# Wrapper: Fragment size distribution plot
+plot_frag_sizes <- function(proj) {
+  plotFragmentSizes(ArchRProj = proj)
+}
+
+# Wrapper: TSS enrichment profiles
+plot_tss_profiles <- function(proj) {
+  plotTSSEnrichment(ArchRProj = proj)
+}
+
+
+```
+
+
+
+#4 Set the genome to be used
+```{r}
+# based on the Cell Ranger output web summary, the reference genome used was mouse mm10
+#genome version must match the genome version that was used for alignment
+addArchRGenome("mm10")
+```
+#5 Create ArchR project ----------------------------------------------------------------------
+# Arrow Files Generation
+```{r}
+inputFiles_10X <- c("~/scratch4-mjung9/ryuda1/241126_RYud/RY41_ATAC/outs/fragments.tsv.gz", "~/scratch4-mjung9/ryuda1/241126_RYud/RY46_ATAC/outs/fragments.tsv.gz")
+names(inputFiles_10X) <- c("RY41","RY46")
+
+ArrowFiles<- createArrowFiles(
+  inputFiles = inputFiles_10X,
+  sampleNames = names(inputFiles_10X),
+  minTSS = 4, # Dont set this too high because you can always increase later,
+  minFrags = 1000,
+  addTileMat = TRUE,
+  addGeneScoreMat = TRUE,
+  force = TRUE
+)
+```
+
+# ArchR Project generation
+```{r}
+# 
+atac_proj<- ArchRProject(
+  ArrowFiles = ArrowFiles,
+  outputDirectory = "ArchProject_raw", # relative to working directory
+  copyArrows = TRUE # This is recommended so that you maintain an unaltered copy for later usage
+)
+
+```
+
+#6 Save R project and load as a new R project
+```{r}
+saveArchRProject(atac_proj, outputDirectory = 'ArchProject_raw', load = F) # save the original untouch project in ArchProject_raw directory
+
+atac_proj_preprocess<-saveArchRProject(atac_proj, outputDirectory='ArchRProject_preprocessing', load=T) # save and reload the project but change into a new project name as atac_proj_preprocess
+```
+# Add excluded_Reasons from singlecell csv file
+```{r}
+ry41_meta_df <- read.csv("~/scratch4-mjung9/ryuda1/241126_RYud/RY41_ATAC/outs/singlecell.csv", stringsAsFactors = FALSE)
+ry41_meta_df$cell <- paste0("RY41#", ry41_meta_df$barcode)
+head(ry41_meta_df$cell)
+sum(ry41_meta_df$cell %in% atac_proj_preprocess$cellNames)
+
+
+ry46_meta_df <- read.csv("~/scratch4-mjung9/ryuda1/241126_RYud/RY46_ATAC/outs/singlecell.csv", stringsAsFactors = FALSE)
+ry46_meta_df$cell <- paste0("RY46#", ry46_meta_df$barcode)
+head(ry46_meta_df$cell)
+sum(ry46_meta_df$cell %in% atac_proj_preprocess$cellNames)
+
+combined_meta_df <-rbind(ry4_meta_df, ry46_meta_df)
+
+barcode41<-ry41_meta_df$barcode
+barcode46<-ry46_meta_df$barcode
+identical(barcode41, barcode46)
+```
+
+
+#7 Identify doublets by using doubScores
+```{r}
+doubScores<- addDoubletScores(
+    input = getArrowFiles(atac_proj_preprocess),
+    k = 10, #Refers to how many cells near a "pseudo-doublet" to count.
+    knnMethod = "UMAP", #Refers to the embedding to use for nearest neighbor search with doublet projection.
+    LSIMethod = 1
+)
+```
+
+#8 Plot QC metrics for TSS and Fragments before filtering
+```{r}
+# TSS and nFragment quality metrics
+plotQC <- plotGroups(
+  ArchRProj = atac_proj_preprocess,
+  groupBy = "Sample", 
+  colorBy = "cellColData",
+  name = c("TSSEnrichment", "nFrags")
+)
+plotQC
+
+# Fragment size distribution metrics
+plotFragDist<- plotFragmentSizes(ArchRProj = atac_proj_preprocess)
+plotFragDist
+
+# TSS enrichment profiles
+TSSenrichmentplot<- plotTSSEnrichment(ArchRProj = atac_proj_preprocess)
+TSSenrichmentplot
+
+```
+
+```{r}
+# plot QC metrics as PDF files
+plotPDF(plotQC, plotFragDist, TSSenrichmentplot, name = "QC-Sample-FragSizes-TSSProfile_before_doublet_removal-2025-06-17.pdf", ArchRProj = atac_proj_preprocess, addDOC = FALSE, width = 5, height = 5)
+## Plotting Ggplot!
+```
+
+```{r}
+# Ploting Density plot of Log Unique fragment vs TSS enrichment score before filtering
+samples <- unique(atac_proj_preprocess$Sample)
+
+plots <- lapply(samples, function(s) {
+    cells <- rownames(getCellColData(atac_proj_preprocess))[atac_proj_preprocess$Sample == s]
+    df <- getCellColData(atac_proj_preprocess, 
+                         select = c("log10(nFrags)", "TSSEnrichment"))[cells, ]
+    
+    ggPoint(
+        x = df[,1], 
+        y = df[,2], 
+        colorDensity = TRUE,
+        continuousSet = "sambaNight",
+        xlabel = "Log10 Unique Fragments",
+        ylabel = "TSS Enrichment",
+        xlim = c(log10(500), quantile(df[,1], probs = 0.99)),
+        ylim = c(0, quantile(df[,2], probs = 0.99))
+    ) + ggtitle(s) +
+      geom_hline(yintercept = 6, lty = "dashed") + 
+      geom_vline(xintercept = 3, lty = "dashed")
+})
+
+for (i in seq_along(samples)) {
+    ggsave(filename = paste0("ArchRProject_preprocessing/Plots/QC_FragmentCountvsTSS_before_filtering_", samples[i], ".pdf"), plot = plots[[i]], dpi = 300, width = 5, height = 4)
+}
+```
+
+#9 Attach DoubletEnrichment score into the metadata
+```{r}
+# from doubletScore calculated in the chunk 7, now extract DoubletEnrichment and attach the value to each cell in the metada
+# Extract doublet scores and enrichment per cell
+doublet_df <- data.frame(
+  DoubletEnrichment = unlist(lapply(doubScores, function(x) x$doubletEnrich)),
+  DoubletScore = unlist(lapply(doubScores, function(x) x$doubletScore)),
+  cellNames = gsub('^.*\\.(.*)$', '\\1', names(unlist(lapply(doubScores, function(x) x$doubletEnrich))))
+)
+
+# Match to project cell names and add as metadata columns
+doublet_df <- doublet_df[match(atac_proj_preprocess$cellNames, doublet_df$cellNames), ]
+atac_proj_preprocess$DoubletEnrichment <- doublet_df$DoubletEnrichment
+atac_proj_preprocess$DoubletScore <- doublet_df$DoubletScore
+```
+
+#10 UMAP before filtering-----------------------------------------------------------
+```{r}
+# 1. Add IterativeLSI (or use Harmony if you prefer)
+atac_proj_preprocess <- addIterativeLSI(
+  ArchRProj = atac_proj_preprocess,
+  useMatrix = "TileMatrix",
+  name = "IterativeLSI",
+  iterations = 2,
+  clusterParams = list(resolution = 0.2, sampleCells = 10000, n.start = 10),
+  varFeatures = 25000,
+  dimsToUse = 1:30
+)
+
+# 2. Add clusters (optional, but good to have for UMAP structure)
+atac_proj_preprocess <- addClusters(
+  input = atac_proj_preprocess,
+  reducedDims = "IterativeLSI"
+)
+
+# 3. Add UMAP embedding
+atac_proj_preprocess <- addUMAP(
+  ArchRProj = atac_proj_preprocess,
+  reducedDims = "IterativeLSI"
+)
+
+```
+# Plot sample-separated UMAPs for unfiltered ArchR project
+```{r}
+library(ggplot2)
+library(ggrepel)
+plot_umap_sample <- function(proj, sample_name, by = "Clusters", pt.size = 0.1) {
+  if (!"Sample" %in% colnames(proj@cellColData)) {
+    stop("Sample metadata not found in ArchR project.")
+  }
+
+  umap_df <- getEmbedding(proj, embedding = "UMAP", returnDF = TRUE)
+  colnames(umap_df)[1:2] <- c("UMAP_1", "UMAP_2")  # Rename axes
+
+  meta <- getCellColData(proj, select = c("Sample", by))
+  
+  umap_df$Sample <- meta$Sample
+  umap_df$Cluster <- meta[[by]]
+
+  umap_df <- umap_df[umap_df$Sample == sample_name, ]
+
+  if (nrow(umap_df) == 0) stop("No cells found for the given sample.")
+  
+  # Define your custom colors
+cluster_colors <- c(
+  "C1" = "#c795c3",
+  "C2" = "#377EB8",
+  "C3" = "#2abd09",
+  "C4" = "#121210",
+  "C5" = "#923849",
+  "C6" = "#05f2b6",
+  "C7" = "#d19945",
+  "C8" = "#e37814",
+  "C9" = "#2ab842",
+  "C10" = "#10c4bb",
+  "C11" = "#fce303",
+  "C12" = "#eba3a2",
+  "C13" = "#c109e6",
+  "C14" = "#dbd5c8",
+  "C15" = "#f5050d",
+  "C16" = "#6a05f7",
+  "C17" = "#0515f7",
+  "C18" = "#f5f593",
+  "C19" = "#fcc868",
+  "C20" = "#fc9e68",
+  "C21" = "#d5fc68"
+  # Add more if needed
+)
+
+ desired_order <- c("C1", "C2", "C3", "C4", "C5", "C6", 
+                   "C7", "C8", "C9", "C10", "C11", "C12", 
+                   "C13", "C14", "C15", "C16", "C17", "C18", 
+                   "C19", "C20", "C21") # custom order
+umap_df$Cluster <- factor(umap_df$Cluster, levels = desired_order)
+cluster_colors <- cluster_colors[desired_order]
+
+# Get combined axis limits
+xy_range <- range(c(umap_df$UMAP_1, umap_df$UMAP_2))
+library(dplyr)
+
+# Compute cluster centroids
+cluster_centroids <- umap_df %>%
+  group_by(Cluster) %>%
+  summarize(
+    UMAP_1 = mean(UMAP_1),
+    UMAP_2 = mean(UMAP_2)
+  )
+
+cluster_centroids$label <- gsub("^C", "", cluster_centroids$Cluster)
+
+# Plot
+ggplot(umap_df, aes(x = UMAP_1, y = UMAP_2, color = Cluster)) +
+  geom_point(size = pt.size) +
+  geom_text_repel(data = cluster_centroids,aes(label = Cluster),
+  size = 2, fontface = "bold", color = "black",
+  show.legend = FALSE) +
+  scale_color_manual(values = cluster_colors) +
+  guides(color = guide_legend(ncol = 1)) +
+  coord_fixed(ratio = 1) +
+  xlim(-7, 15) +
+  ylim(-12, 7) +
+  theme_minimal() +
+  ggtitle(paste0("UMAP - ", sample_name))
+  
+}
+
+RY41_UMAP <- plot_umap_sample(atac_proj_preprocess, sample_name = "RY41", pt.size = 0.1)
+RY41_UMAP
+RY46_UMAP <- plot_umap_sample(atac_proj_preprocess, sample_name = "RY46", pt.size = 0.1)
+RY46_UMAP
+
+ggsave("UMAP_No_Harmony_before_Filtering_RY41.pdf", print(RY41_UMAP), device=cairo_pdf,width = 10, height = 6, units = c("in"))
+ggsave("UMAP_No_Harmony_before_Filtering_RY46.pdf", print(RY46_UMAP), device=cairo_pdf,width = 10, height = 6, units = c("in"))
+ggsave("UMAP_No_Harmony_before_Filtering_by_cluster_split_samples.pdf", print(RY41_UMAP + RY46_UMAP), device=cairo_pdf,width = 10, height = 6, units = c("in"))
+```
+
+
+```{r}
+atac_proj_preprocess<-saveArchRProject(atac_proj_preprocess, outputDirectory='ArchRProject_preprocessing', load=T) # save to update the same  atac_proj_preprocess in disk and reload it again with the same name in the R session
+```
+
+#11 (FILTERING METHOD 1) Doublet removal using ArchR built-in function 
+```{r}
+atac_proj_preprocess_filtered<-saveArchRProject(atac_proj_preprocess, outputDirectory='ArchRProject_preprocessing_filtered_method1', load=T)
+
+atac_proj_preprocess_filtered<-filterDoublets(atac_proj_preprocess) #filter and create a new project after filtering with Method 1
+
+```
+
+#11a Inspect post filtering method 1------------------------------------
+
+```{r}
+# Re-run UMAP after filtering
+atac_proj_preprocess_filtered <- addUMAP(
+    ArchRProj = atac_proj_preprocess_filtered,
+    reducedDims = "IterativeLSI",
+    force = T
+  )
+
+# Visualize UMAP after filtering
+plot_qc_umap(atac_proj_preprocess_filtered)
+# summarize filtering effect
+summarize_filtering_effect(atac_proj_preprocess, atac_proj_preprocess_filtered)
+# Double Enrichment distribution
+plot_doublet_histogram(atac_proj_preprocess_filtered)
+# Wrapper: TSS enrichment and nFrags QC plots
+plot_qc_metrics(atac_proj_preprocess_filtered)
+#plot fragment sizes
+plot_frag_sizes(atac_proj_preprocess_filtered)
+# plot TSS profiles
+plot_tss_profiles(atac_proj_preprocess_filtered)
+
+# UMAP of doublet enrichment scores
+plotEmbedding(
+  ArchRProj = atac_proj_preprocess_filtered,
+  colorBy = "cellColData",
+  name = "DoubletEnrichment",
+  embedding = "UMAP"
+)
+
+# create density plot - log10(Unique Fragments) vs TSS enrichment score for unfiltered project
+df_filtered1 <- getCellColData(atac_proj_preprocess_filtered, select = c("log10(nFrags)", "TSSEnrichment"))
+df_filtered1
+
+p_filtered1 <- ggPoint(
+    x = df_filtered1[,1], 
+    y = df_filtered1[,2], 
+    colorDensity = TRUE,
+    continuousSet = "sambaNight",
+    xlabel = "Log10 Unique Fragments",
+    ylabel = "TSS Enrichment",
+    xlim = c(log10(500), quantile(df_filtered1[,1], probs = 0.99)),
+    ylim = c(0, quantile(df_filtered1[,2], probs = 0.99))
+) + geom_hline(yintercept = 6, lty = "dashed") + geom_vline(xintercept = 3, lty = "dashed")
+
+p_filtered1
+```
+
+```{r}
+# Ploting Density plot of Log Unique fragment vs TSS enrichment score after Method 1 filtering
+samples <- unique(atac_proj_preprocess_filtered$Sample)
+
+plots <- lapply(samples, function(s) {
+    cells <- rownames(getCellColData(atac_proj_preprocess_filtered))[atac_proj_preprocess_filtered$Sample == s]
+    df <- getCellColData(atac_proj_preprocess_filtered, 
+                         select = c("log10(nFrags)", "TSSEnrichment"))[cells, ]
+    
+    ggPoint(
+        x = df[,1], 
+        y = df[,2], 
+        colorDensity = TRUE,
+        continuousSet = "sambaNight",
+        xlabel = "Log10 Unique Fragments",
+        ylabel = "TSS Enrichment",
+        xlim = c(log10(500), quantile(df[,1], probs = 0.99)),
+        ylim = c(0, quantile(df[,2], probs = 0.99))
+    ) + ggtitle(s) +
+      geom_hline(yintercept = 6, lty = "dashed") + 
+      geom_vline(xintercept = 3, lty = "dashed")
+})
+
+for (i in seq_along(samples)) {
+    ggsave(filename = paste0("ArchRProject_preprocessing_filtered_method1/Plots/QC_FragmentCountvsTSS_after_method1_filtering_", samples[i], ".pdf"), plot = plots[[i]], dpi = 300, width = 5, height = 4)
+}
+```
+
+
+
+#11b Save ArchR project after filtering
+```{r}
+saveArchRProject(atac_proj_preprocess_filtered, outputDirectory='ArchRProject_preprocessing_filtered_method1', load=F)
+```
+
+
+in this section, we would like to inspect the effect of ArchR-built in filtering function on UMAP clustering.
+
+We will also check one-by-one the dimensionality reduction performed either without or with harmony batch correction affect the UMAP clustering 
+#11c Dimensionality reduction (LSI) + clustering + UMAP plotting (UMAP plot highlighted by sample)
+```{r}
+# Load a Method1 filtered ArchR project that was saved from ArchRProject_preprocessing_filtered_method1 directory
+atac_proj_preprocess_filtered <-loadArchRProject(path = "./ArchRProject_preprocessing_filtered_method1/")
+
+# Save and make a copy of the same project into a new directory. By doing so, we prevent overriding the ArchRProject_preprocessing_filtered_method1 directory
+atac_proj_DimRed_no_Harmony_from_filteredMethod1<-saveArchRProject(atac_proj_preprocess_filtered,outputDirectory='ArchRProject_DimReduction_no_Harmony_from_filteredmethod1', load=T)
+
+# Run full clustering pipeline (LSI + clustering + UMAP)
+run_clustering_pipeline <- function(proj, dims = 1:30, resolution = 0.8) {
+  message("\u25b6\ufe0f Running IterativeLSI, clustering, and UMAP embedding")
+  proj <- addIterativeLSI(
+    ArchRProj = proj,
+    useMatrix = "TileMatrix",
+    name = "IterativeLSI",
+    iterations = 2,
+    clusterParams = list(resolution = resolution, sampleCells = NULL, n.start = 10),
+    varFeatures = 25000,
+    dimsToUse = dims,
+    force = TRUE
+  )
+  proj <- addClusters(
+    input = proj,
+    reducedDims = "IterativeLSI",
+    method = "Seurat",
+    name = "Clusters",
+    resolution = resolution,
+    force = TRUE
+  )
+  proj <- addUMAP(
+    ArchRProj = proj,
+    reducedDims = "IterativeLSI",
+    force = TRUE
+  )
+  return(proj)
+}
+
+run_clustering_pipeline(atac_proj_DimRed_no_Harmony_from_filteredMethod1,dims = 1:30, resolution = 0.8)
+```
+#11d UMAP plot on the DimRed without Harmony of filtered method 1
+```{r}
+library(ggplot2)
+library(ggrepel)
+plot_umap_sample <- function(proj, sample_name, by = "Clusters", pt.size = 0.1) {
+  if (!"Sample" %in% colnames(proj@cellColData)) {
+    stop("Sample metadata not found in ArchR project.")
+  }
+
+  umap_df <- getEmbedding(proj, embedding = "UMAP", returnDF = TRUE)
+  colnames(umap_df)[1:2] <- c("UMAP_1", "UMAP_2")  # Rename axes
+
+  meta <- getCellColData(proj, select = c("Sample", by))
+  
+  umap_df$Sample <- meta$Sample
+  umap_df$Cluster <- meta[[by]]
+
+  umap_df <- umap_df[umap_df$Sample == sample_name, ]
+
+  if (nrow(umap_df) == 0) stop("No cells found for the given sample.")
+  
+  # Define your custom colors
+cluster_colors <- c(
+  "C1" = "#c795c3",
+  "C2" = "#377EB8",
+  "C3" = "#2abd09",
+  "C4" = "#121210",
+  "C5" = "#923849",
+  "C6" = "#05f2b6",
+  "C7" = "#d19945",
+  "C8" = "#e37814",
+  "C9" = "#2ab842",
+  "C10" = "#10c4bb",
+  "C11" = "#fce303",
+  "C12" = "#eba3a2",
+  "C13" = "#c109e6",
+  "C14" = "#dbd5c8",
+  "C15" = "#f5050d",
+  "C16" = "#6a05f7",
+  "C17" = "#0515f7",
+  "C18" = "#f5f593",
+  "C19" = "#fcc868",
+  "C20" = "#fc9e68",
+  "C21" = "#d5fc68"
+  # Add more if needed
+)
+
+ desired_order <- c("C1", "C2", "C3", "C4", "C5", "C6", 
+                   "C7", "C8", "C9", "C10", "C11", "C12", 
+                   "C13", "C14", "C15", "C16", "C17", "C18", 
+                   "C19", "C20", "C21") # custom order
+umap_df$Cluster <- factor(umap_df$Cluster, levels = desired_order)
+cluster_colors <- cluster_colors[desired_order]
+
+# Get combined axis limits
+xy_range <- range(c(umap_df$UMAP_1, umap_df$UMAP_2))
+library(dplyr)
+
+# Compute cluster centroids
+cluster_centroids <- umap_df %>%
+  group_by(Cluster) %>%
+  summarize(
+    UMAP_1 = mean(UMAP_1),
+    UMAP_2 = mean(UMAP_2)
+  )
+
+cluster_centroids$label <- gsub("^C", "", cluster_centroids$Cluster)
+
+# Plot
+ggplot(umap_df, aes(x = UMAP_1, y = UMAP_2, color = Cluster)) +
+  geom_point(size = pt.size) +
+  geom_text_repel(data = cluster_centroids,aes(label = Cluster),
+  size = 2, fontface = "bold", color = "black",
+  show.legend = FALSE) +
+  scale_color_manual(values = cluster_colors) +
+  guides(color = guide_legend(ncol = 1)) +
+  coord_fixed(ratio = 1) +
+  xlim(-7, 15) +
+  ylim(-12, 7) +
+  theme_minimal() +
+  ggtitle(paste0("UMAP - ", sample_name))
+  
+}
+
+RY41_filteredMethod1_UMAP <- plot_umap_sample(atac_proj_DimRed_no_Harmony_from_filteredMethod1, sample_name = "RY41", pt.size = 0.1)
+RY41_filteredMethod1_UMAP
+
+RY46_filteredMethod1_UMAP <- plot_umap_sample(atac_proj_DimRed_no_Harmony_from_filteredMethod1, sample_name = "RY46", pt.size = 0.1)
+RY46_filteredMethod1_UMAP
+
+ggsave("ArchRProject_DimReduction_no_Harmony_from_filteredmethod1/Plots/UMAP_No_Harmony_Method1_filtered_by_cluster_RY41.pdf", print(RY41_filteredMethod1_UMAP), device=cairo_pdf,width = 10, height = 6, units = c("in"))
+
+ggsave("ArchRProject_DimReduction_no_Harmony_from_filteredmethod1/Plots/UMAP_No_Harmony_Method1_filtered_by_cluster_RY46.pdf", print(RY46_filteredMethod1_UMAP), device=cairo_pdf,width = 10, height = 6, units = c("in"))
+
+ggsave("ArchRProject_DimReduction_no_Harmony_from_filteredmethod1/Plots/UMAP_No_Harmony_Method1_filtered_by_cluster_split_samples.pdf", print(RY41_filteredMethod1_UMAP + RY46_filteredMethod1_UMAP), device=cairo_pdf,width = 10, height = 6, units = c("in"))
+
+```
+
+#11e Dimensionality reduction (LSI) + clustering + UMAP ploting (With harmony correction)
+```{r}
+# Load the original project atac_proj_preprocess_filtered2, make a copy of it and rename it to atac_proj_DimRed_WITH_Harmony_filtered2. By doing so, we can still preserve the original atac_proj_preprocess_filtered2 and avoid overriding it when we do DimRed calculation. 
+
+atac_proj_DimRed_WITH_Harmony_filtered1<-saveArchRProject(atac_proj_preprocess_filtered, outputDirectory='ArchRProject_DimReduction_WITH_Harmony_from_filteredmethod1', load=T)
+
+# Run clustering with Harmony batch correction
+run_clustering_with_harmony <- function(proj, batch_var = "Sample", dims = 1:30, resolution = 0.8) {
+  message("\u25b6\ufe0f Running IterativeLSI + Harmony + clustering + UMAP")
+  proj <- addIterativeLSI(
+    ArchRProj = proj,
+    useMatrix = "TileMatrix",
+    name = "IterativeLSI",
+    iterations = 2,
+    clusterParams = list(resolution = resolution, sampleCells = NULL, n.start = 10),
+    varFeatures = 25000,
+    dimsToUse = dims,
+    force = TRUE
+  )
+  proj <- addHarmony(
+    ArchRProj = proj,
+    reducedDims = "IterativeLSI",
+    name = "Harmony",
+    groupBy = batch_var
+  )
+  proj <- addClusters(
+    input = proj,
+    reducedDims = "Harmony",
+    method = "Seurat",
+    name = "Clusters",
+    resolution = resolution,
+    force = TRUE
+  )
+  proj <- addUMAP(
+    ArchRProj = proj,
+    reducedDims = "Harmony",
+    name = "UMAP",
+    force = TRUE
+  )
+  return(proj)
+}
+
+run_clustering_with_harmony(atac_proj_DimRed_WITH_Harmony_filtered1, batch_var = "Sample", dims = 1:30, resolution = 0.8)
+
+# save the project
+saveArchRProject(atac_proj_DimRed_WITH_Harmony_filtered1, outputDirectory='ArchRProject_DimReduction_WITH_Harmony_from_filteredmethod1', load=F)
+
+```
+
+#11f Plot UMAP Harmony based on clusters and split them by sample
+```{r}
+RY41_UMAP_harmony_filtered1<-plot_umap_sample(atac_proj_DimRed_WITH_Harmony_filtered1, sample_name = "RY41", by = "Clusters", pt.size = 0.1)
+
+RY46_UMAP_harmony_filtered1<-plot_umap_sample(atac_proj_DimRed_WITH_Harmony_filtered1, sample_name = "RY46", by = "Clusters", pt.size = 0.1)
+
+ggsave("ArchRProject_DimReduction_WITH_Harmony_from_filteredmethod1/Plots/UMAP_Harmony_method1_filtered_by_cluster_RY41.pdf", print(RY41_UMAP_harmony_filtered1), device=cairo_pdf,width = 10, height = 6, units = c("in"))
+
+ggsave("ArchRProject_DimReduction_WITH_Harmony_from_filteredmethod1/Plots/UMAP_Harmony_method1_filtered_by_cluster_RY46.pdf", print(RY46_UMAP_harmony_filtered1), device=cairo_pdf,width = 10, height = 6, units = c("in"))
+
+ggsave("ArchRProject_DimReduction_WITH_Harmony_from_filteredmethod1/Plots/UMAP_Harmony_method1_filtered_by_cluster_split_ALLsamples.pdf", print(RY41_UMAP_harmony_filtered1+ RY46_UMAP_harmony_filtered1), device=cairo_pdf,width = 10, height = 6, units = c("in"))
+```
+
+#--------------------------------------------------------------------
+
+What about manual doublet filtering and also consider Simon Malte's code from https://github.com/mathosi/immune_cell_atlas/blob/main/archr.R
+
+do you think if the manual doublet removal perform better than ArchR built-in function? 
+
+#12 (FILTERING METHOD 2) Manual doublet filtering using custom R filter function
+```{r}
+# since we already calculated doubscores in the chunck 7, we can now try to figure out what if we do it manually is better
+
+# reload again the unfiltered project and make a copy into a new directory
+atac_proj_preprocess_filtered2<-saveArchRProject(atac_proj_preprocess, outputDirectory='ArchRProject_preprocessing_filtered_method2', load=T)
+
+```
+
+```{r}
+# Summarize retained cell fractions across thresholds
+# This is to calculate how many cells are retained if different threshold of doublet enrichment are applied
+summarize_doublet_thresholds(atac_proj_preprocess_filtered2)
+```
+
+In this customised filter function, we included parameter tss enrichment min 8 and nFragment min 1000. We used threshold for doublets 1.5
+```{r}
+# Function to filter cells based on parameter tss enrichment min 8 and nFragment min 1000 
+drop_low_quality_cells <- function(proj, doublet_thresh = 1.5, tss_thresh = 6, frag_thresh = 1000) {
+  message("\u2714\ufe0f Filtering ArchR project with thresholds:")
+  message(paste("  DoubletEnrichment <", doublet_thresh))
+  message(paste("  TSSEnrichment >", tss_thresh))
+  message(paste("  nFrags >", frag_thresh))
+
+  cell_data <- as.data.frame(proj@cellColData)
+  message(sprintf("  Cells before filtering: %d", nrow(cell_data)))
+
+  keep <- cell_data$DoubletEnrichment < doublet_thresh &
+          cell_data$TSSEnrichment > tss_thresh &
+          cell_data$nFrags > frag_thresh
+
+  # Optional filtering by excluded_reason if present
+  if ("excluded_reason" %in% colnames(cell_data)) {
+    message("  Filtering cells with excluded_reason == 0")
+    keep <- keep & cell_data$excluded_reason == 0
+  }
+
+  message(sprintf("  Cells after filtering: %d", sum(keep)))
+
+  cell_names <- rownames(cell_data)[keep]
+  proj_filtered <- proj[cell_names, ]
+  return(proj_filtered)
+}
+
+atac_proj_preprocess_filtered2<-drop_low_quality_cells(atac_proj_preprocess_filtered2, doublet_thresh = 1.5, tss_thresh = 6, frag_thresh = 1000)
+```
+
+#12a QC inspection following manual filtering above
+```{r}
+# Re-run UMAP after filtering
+rerun_umap(atac_proj_preprocess_filtered2)
+# Visualize UMAP after filtering
+plot_qc_umap(atac_proj_preprocess_filtered2)
+# summarize filtering effect
+summarize_filtering_effect(atac_proj_preprocess, atac_proj_preprocess_filtered2)
+# Double Enrichment distribution
+plot_doublet_histogram(atac_proj_preprocess_filtered2)
+# Wrapper: TSS enrichment and nFrags QC plots
+plot_qc_metrics(atac_proj_preprocess_filtered2)
+#plot fragment sizes
+plot_frag_sizes(atac_proj_preprocess_filtered2)
+# plot TSS profiles
+plot_tss_profiles(atac_proj_preprocess_filtered2)
+
+# UMAP of doublet enrichment scores
+plotEmbedding(
+  ArchRProj = atac_proj_preprocess_filtered2,
+  colorBy = "cellColData",
+  name = "DoubletEnrichment",
+  embedding = "UMAP"
+)
+
+# create density plot - log10(Unique Fragments) vs TSS enrichment score for unfiltered project
+df <- getCellColData(atac_proj_preprocess, select = c("log10(nFrags)", "TSSEnrichment"))
+df
+
+p <- ggPoint(
+    x = df[,1], 
+    y = df[,2], 
+    colorDensity = TRUE,
+    continuousSet = "sambaNight",
+    xlabel = "Log10 Unique Fragments",
+    ylabel = "TSS Enrichment",
+    xlim = c(log10(500), quantile(df[,1], probs = 0.99)),
+    ylim = c(0, quantile(df[,2], probs = 0.99))
+) + geom_hline(yintercept = 6, lty = "dashed") + geom_vline(xintercept = 3, lty = "dashed")
+
+p
+
+# create density plot - log10(Unique Fragments) vs TSS enrichment score for filtered2 project
+df_filtered2 <- getCellColData(atac_proj_preprocess_filtered2, select = c("log10(nFrags)", "TSSEnrichment"))
+df_filtered2
+
+p_filtered2 <- ggPoint(
+    x = df_filtered2[,1], 
+    y = df_filtered2[,2], 
+    colorDensity = TRUE,
+    continuousSet = "sambaNight",
+    xlabel = "Log10 Unique Fragments",
+    ylabel = "TSS Enrichment",
+    xlim = c(log10(500), quantile(df_filtered2[,1], probs = 0.99)),
+    ylim = c(0, quantile(df_filtered2[,2], probs = 0.99))
+) + geom_hline(yintercept = 6, lty = "dashed") + geom_vline(xintercept = 3, lty = "dashed")
+
+p_filtered2
+```
+```{r}
+# Ploting Density plot of Log Unique fragment vs TSS enrichment score
+samples <- unique(atac_proj_preprocess_filtered2$Sample)
+
+plots <- lapply(samples, function(s) {
+    cells <- rownames(getCellColData(atac_proj_preprocess_filtered2))[atac_proj_preprocess_filtered2$Sample == s]
+    df <- getCellColData(atac_proj_preprocess_filtered2, 
+                         select = c("log10(nFrags)", "TSSEnrichment"))[cells, ]
+    
+    ggPoint(
+        x = df[,1], 
+        y = df[,2], 
+        colorDensity = TRUE,
+        continuousSet = "sambaNight",
+        xlabel = "Log10 Unique Fragments",
+        ylabel = "TSS Enrichment",
+        xlim = c(log10(500), quantile(df[,1], probs = 0.99)),
+        ylim = c(0, quantile(df[,2], probs = 0.99))
+    ) + ggtitle(s) +
+      geom_hline(yintercept = 6, lty = "dashed") + 
+      geom_vline(xintercept = 3, lty = "dashed")
+})
+
+for (i in seq_along(samples)) {
+    ggsave(filename = paste0("ArchRProject_preprocessing_filtered_method2/Plots/QC_FragmentCountvsTSS_after_method2_filtering_", samples[i], ".pdf"), plot = plots[[i]], dpi = 300, width = 5, height = 4)
+}
+```
+
+
+#12b further calculation to assess parameters after and before filtering
+```{r}
+cell_data <- as.data.frame(atac_proj_preprocess_filtered2@cellColData)
+
+summary(cell_data$DoubletEnrichment)
+summary(cell_data$TSSEnrichment)
+summary(cell_data$nFrags)
+table(cell_data$excluded_reason)
+
+table(cell_data$DoubletEnrichment < 1.25)
+table(cell_data$TSSEnrichment > 8)
+table(cell_data$nFrags > 1000)
+table(cell_data$excluded_reason == 0)
+
+# Combine logicals to see how each condition narrows things
+keep_doublet <- cell_data$DoubletEnrichment < 1.25
+keep_tss <- cell_data$TSSEnrichment > 8
+keep_frags <- cell_data$nFrags > 1000
+keep_excluded <- cell_data$excluded_reason == 0
+
+table(keep_doublet & keep_tss & keep_frags & keep_excluded)
+```
+
+#12b Save the filtered project
+```{r}
+atac_proj_preprocess_filtered2<-saveArchRProject(atac_proj_preprocess_filtered2, outputDirectory='ArchRProject_preprocessing_filtered_method2', load=T)
+```
+
+
+#12d Dimensionality reduction (LSI) + clustering + UMAP ploting (Without harmony batch correction)
+we will calculate the dimensionality reduction, perform clustering and creating UMAP embedding from filtered2 project
+```{r}
+# Load atac_proj_preprocess_filtered2 and save as a copy into a new directory, ArchRProject_DimReduction_no_Harmony_from_filteredmethod2, that will be used for Dimentionality Reduction without Harmony for filtered2 project. By doing so, we make a copy of atac_proj_preprocess_filtered2 and assign a new name to avoid overriding
+
+atac_proj_DimRed_no_Harmony_filtered2<-saveArchRProject(atac_proj_preprocess_filtered2, outputDirectory='ArchRProject_DimReduction_no_Harmony_from_filteredmethod2', load=T)
+
+# Run full clustering pipeline (LSI + clustering + UMAP)
+run_clustering_pipeline <- function(proj, dims = 1:30, resolution = 0.8) {
+  message("\u25b6\ufe0f Running IterativeLSI, clustering, and UMAP embedding")
+  proj <- addIterativeLSI(
+    ArchRProj = proj,
+    useMatrix = "TileMatrix",
+    name = "IterativeLSI",
+    iterations = 2,
+    clusterParams = list(resolution = resolution, sampleCells = NULL, n.start = 10),
+    varFeatures = 25000,
+    dimsToUse = dims,
+    force = TRUE
+  )
+  proj <- addClusters(
+    input = proj,
+    reducedDims = "IterativeLSI",
+    method = "Seurat",
+    name = "Clusters",
+    resolution = resolution,
+    force = TRUE
+  )
+  proj <- addUMAP(
+    ArchRProj = proj,
+    reducedDims = "IterativeLSI",
+    force = TRUE
+  )
+  return(proj)
+}
+
+run_clustering_pipeline(atac_proj_DimRed_no_Harmony_filtered2,dims = 1:30, resolution = 0.8)
+```
+
+```{r}
+# Check how many clusters were generated
+atac_proj_DimRed_no_Harmony_filtered2$Clusters %>% unique() %>% length ()
+```
+
+#12e UMAP Plot splitted by samples but doing it manually in ggplot2
+```{r}
+library(ggplot2)
+library(ggrepel)
+plot_umap_sample <- function(proj, sample_name, by = "Clusters", pt.size = 0.1) {
+  if (!"Sample" %in% colnames(proj@cellColData)) {
+    stop("Sample metadata not found in ArchR project.")
+  }
+
+  umap_df <- getEmbedding(proj, embedding = "UMAP", returnDF = TRUE)
+  colnames(umap_df)[1:2] <- c("UMAP_1", "UMAP_2")  # Rename axes
+
+  meta <- getCellColData(proj, select = c("Sample", by))
+  
+  umap_df$Sample <- meta$Sample
+  umap_df$Cluster <- meta[[by]]
+
+  umap_df <- umap_df[umap_df$Sample == sample_name, ]
+
+  if (nrow(umap_df) == 0) stop("No cells found for the given sample.")
+  
+  # Define your custom colors
+cluster_colors <- c(
+  "C1" = "#c795c3",
+  "C2" = "#377EB8",
+  "C3" = "#2abd09",
+  "C4" = "#121210",
+  "C5" = "#923849",
+  "C6" = "#05f2b6",
+  "C7" = "#d19945",
+  "C8" = "#e37814",
+  "C9" = "#2ab842",
+  "C10" = "#10c4bb",
+  "C11" = "#fce303",
+  "C12" = "#eba3a2",
+  "C13" = "#c109e6",
+  "C14" = "#dbd5c8",
+  "C15" = "#f5050d",
+  "C16" = "#6a05f7",
+  "C17" = "#0515f7",
+  "C18" = "#f5f593",
+  "C19" = "#fcc868",
+  "C20" = "#fc9e68",
+  "C21" = "#d5fc68"
+  # Add more if needed
+)
+
+ desired_order <- c("C1", "C2", "C3", "C4", "C5", "C6", 
+                   "C7", "C8", "C9", "C10", "C11", "C12", 
+                   "C13", "C14", "C15", "C16", "C17", "C18", 
+                   "C19", "C20", "C21") # custom order
+umap_df$Cluster <- factor(umap_df$Cluster, levels = desired_order)
+cluster_colors <- cluster_colors[desired_order]
+
+# Get combined axis limits
+xy_range <- range(c(umap_df$UMAP_1, umap_df$UMAP_2))
+library(dplyr)
+
+# Compute cluster centroids
+cluster_centroids <- umap_df %>%
+  group_by(Cluster) %>%
+  summarize(
+    UMAP_1 = mean(UMAP_1),
+    UMAP_2 = mean(UMAP_2)
+  )
+
+cluster_centroids$label <- gsub("^C", "", cluster_centroids$Cluster)
+
+# Plot
+ggplot(umap_df, aes(x = UMAP_1, y = UMAP_2, color = Cluster)) +
+  geom_point(size = pt.size) +
+  geom_text_repel(data = cluster_centroids,aes(label = Cluster),
+  size = 2, fontface = "bold", color = "black",
+  show.legend = FALSE) +
+  scale_color_manual(values = cluster_colors) +
+  guides(color = guide_legend(ncol = 1)) +
+  coord_fixed(ratio = 1) +
+  xlim(-7, 15) +
+  ylim(-12, 7) +
+  theme_minimal() +
+  ggtitle(paste0("UMAP - ", sample_name))
+  
+}
+
+RY41_no_Harmony_UMAP_filtered2 <- plot_umap_sample(atac_proj_DimRed_no_Harmony_filtered2, sample_name = "RY41", pt.size = 0.1)
+RY41_no_Harmony_UMAP_filtered2
+RY46_no_Harmony_UMAP_filtered2 <- plot_umap_sample(atac_proj_DimRed_no_Harmony_filtered2, sample_name = "RY46", pt.size = 0.1)
+RY46_no_Harmony_UMAP_filtered2
+
+ggsave("ArchRProject_DimReduction_no_Harmony_from_filteredmethod2/Plots/UMAP_No_Harmony_Method2_filtered_by_cluster_RY41.pdf", print(RY41_no_Harmony_UMAP_filtered2), device=cairo_pdf,width = 10, height = 6, units = c("in"))
+
+ggsave("ArchRProject_DimReduction_no_Harmony_from_filteredmethod2/Plots/UMAP_No_Harmony_Method2_filtered_by_cluster_RY46.pdf", print(RY46_no_Harmony_UMAP_filtered2), device=cairo_pdf,width = 10, height = 6, units = c("in"))
+
+ggsave("ArchRProject_DimReduction_no_Harmony_from_filteredmethod2/Plots/UMAP_No_Harmony_Method2_filtered_by_cluster_split_samples.pdf", print(RY41_no_Harmony_UMAP_filtered2 + RY46_no_Harmony_UMAP_filtered2), device=cairo_pdf,width = 10, height = 6, units = c("in"))
+```
+
+
+#12f Dimensionality reduction (LSI) + clustering + UMAP ploting (With harmony correction)
+```{r}
+# Load the original project atac_proj_preprocess_filtered2, make a copy of it and rename it to atac_proj_DimRed_WITH_Harmony_filtered2. By doing so, we can still preserve the original atac_proj_preprocess_filtered2 and avoid overriding it when we do DimRed calculation. 
+
+atac_proj_DimRed_WITH_Harmony_filtered2<-saveArchRProject(atac_proj_preprocess_filtered2, outputDirectory='ArchRProject_DimReduction_WITH_Harmony_from_filteredmethod2', load=T)
+
+# Run clustering with Harmony batch correction
+run_clustering_with_harmony <- function(proj, batch_var = "Sample", dims = 1:30, resolution = 0.8) {
+  message("\u25b6\ufe0f Running IterativeLSI + Harmony + clustering + UMAP")
+  proj <- addIterativeLSI(
+    ArchRProj = proj,
+    useMatrix = "TileMatrix",
+    name = "IterativeLSI",
+    iterations = 2,
+    clusterParams = list(resolution = resolution, sampleCells = NULL, n.start = 10),
+    varFeatures = 25000,
+    dimsToUse = dims,
+    force = TRUE
+  )
+  proj <- addHarmony(
+    ArchRProj = proj,
+    reducedDims = "IterativeLSI",
+    name = "Harmony",
+    groupBy = batch_var
+  )
+  proj <- addClusters(
+    input = proj,
+    reducedDims = "Harmony",
+    method = "Seurat",
+    name = "Clusters",
+    resolution = resolution,
+    force = TRUE
+  )
+  proj <- addUMAP(
+    ArchRProj = proj,
+    reducedDims = "Harmony",
+    name = "UMAP",
+    force = TRUE
+  )
+  return(proj)
+}
+
+run_clustering_with_harmony(atac_proj_DimRed_WITH_Harmony_filtered2, batch_var = "Sample", dims = 1:30, resolution = 0.8)
+
+# save the project
+saveArchRProject(atac_proj_DimRed_WITH_Harmony_filtered2, outputDirectory='ArchRProject_DimReduction_WITH_Harmony_from_filteredmethod2', load=F)
+
+```
+#12g Plot UMAP Harmony based on clusters and split them by sample
+```{r}
+RY41_UMAP_harmony_filtered2<-plot_umap_sample(atac_proj_DimRed_WITH_Harmony_filtered2, sample_name = "RY41", by = "Clusters", pt.size = 0.1)
+
+RY46_UMAP_harmony_filtered2<-plot_umap_sample(atac_proj_DimRed_WITH_Harmony_filtered2, sample_name = "RY46", by = "Clusters", pt.size = 0.1)
+
+ggsave("ArchRProject_DimReduction_WITH_Harmony_from_filteredmethod2/Plots/UMAP_Harmony_manual_filtered_by_cluster_RY41.pdf", print(RY41_UMAP_harmony_filtered2), device=cairo_pdf,width = 10, height = 6, units = c("in"))
+
+ggsave("ArchRProject_DimReduction_WITH_Harmony_from_filteredmethod2/Plots/UMAP_Harmony_manual_filtered_by_cluster_RY46.pdf", print(RY46_UMAP_harmony_filtered2), device=cairo_pdf,width = 10, height = 6, units = c("in"))
+
+ggsave("ArchRProject_DimReduction_WITH_Harmony_from_filteredmethod2/Plots/UMAP_Harmony_manual_filtered_by_cluster_split_ALLsamples.pdf", print(RY41_UMAP_harmony_filtered2+ RY46_UMAP_harmony_filtered2), device=cairo_pdf,width = 10, height = 6, units = c("in"))
+```
+
+#------------------------------------------------------------------------------
+#13 Ploting any QC features (TSS enrichment, nFragments, DoubletEnrichment scores) in the UMAP with Viridis color accross all the generated ArchR Project.
+I plot for all project data after dimensionality reduction
+In this function, we only need to change the project file name
+```{r}
+library(ggplot2)
+library(viridis)
+
+# Function to generate UMAP ----------------------------------------------------
+plot_umap_qc <- function(
+  proj,
+  sample_name,
+  feature = c("nFrags", "TSSEnrichment", "DoubletEnrichment"),
+  log_transform = FALSE,
+  pt.size = 0.1,
+  viridis_option = "D",
+  viridis_direction = 1,
+  fixed_limits = NULL # e.g., c(0, 10)
+) {
+  feature <- match.arg(feature)
+
+  if (!"Sample" %in% colnames(proj@cellColData)) {
+    stop("Sample metadata not found in ArchR project.")
+  }
+
+  # Get UMAP coordinates and metadata
+  umap_df <- getEmbedding(proj, embedding = "UMAP", returnDF = TRUE)
+  colnames(umap_df)[1:2] <- c("UMAP_1", "UMAP_2")
+
+  meta <- getCellColData(proj, select = c("Sample", feature))
+  umap_df$Sample <- meta$Sample
+  umap_df$Feature <- meta[[feature]]
+
+  # Subset to the sample
+  umap_df <- umap_df[umap_df$Sample == sample_name, ]
+
+  if (nrow(umap_df) == 0) stop("No cells found for the given sample.")
+
+  # Optional log10 transform
+  if (log_transform) {
+    umap_df$Feature <- log10(umap_df$Feature + 1)
+    feature_label <- paste0("log10(", feature, ")")
+  } else {
+    feature_label <- feature
+  }
+
+  # Plot
+  p <- ggplot(umap_df, aes(x = UMAP_1, y = UMAP_2, color = Feature)) +
+    geom_point(size = pt.size) +
+    scale_color_viridis_c(
+      option = viridis_option,
+      direction = viridis_direction,
+      name = feature_label,
+      limits = fixed_limits,
+      oob = scales::squish
+    ) +
+    coord_fixed(ratio = 1) +
+    theme_minimal() +
+    theme(legend.position = "right") +
+    ggtitle(paste0("UMAP - ", sample_name, " - ", feature_label))
+
+  return(p)
+}
+
+# UMAP Ploting steps-------------------------------------------------------
+projects_list <- list(
+  Method1_noHarmony = loadArchRProject("ArchRProject_DimReduction_no_Harmony_from_filteredmethod1/"),
+  Method1_Harmony = loadArchRProject("ArchRProject_DimReduction_WITH_Harmony_from_filteredmethod1/"),
+  Method2_noHarmony = loadArchRProject("ArchRProject_DimReduction_no_Harmony_from_filteredmethod2/"),
+  Method2_Harmony = loadArchRProject("ArchRProject_DimReduction_WITH_Harmony_from_filteredmethod2/"),
+  Unfiltered = loadArchRProject("ArchRProject_preprocessing/")
+)
+
+all_plots <- list()
+
+for (proj_name in names(projects_list)) {
+  proj <- projects_list[[proj_name]]
+  sample_names <- unique(proj$Sample)
+
+  plot_grid <- expand.grid(Sample = sample_names, Feature = features, stringsAsFactors = FALSE)
+
+  plots <- mapply(function(sample, feature) {
+    log_tf <- feature == "nFrags"
+
+    lims <- switch(feature,
+      "nFrags" = c(3, 5),
+      "TSSEnrichment" = c(6, 30),
+      "DoubletEnrichment" = c(0, 2),
+      NULL
+    )
+
+    plot_umap_qc(
+      proj = proj,
+      sample_name = sample,
+      feature = feature,
+      log_transform = log_tf,
+      pt.size = 0.1,
+      viridis_option = "D",
+      viridis_direction = 1,
+      fixed_limits = lims
+    )
+  }, sample = plot_grid$Sample, feature = plot_grid$Feature, SIMPLIFY = FALSE)
+
+  names(plots) <- paste0(proj_name, "_", plot_grid$Sample, "_", plot_grid$Feature)
+  all_plots[[proj_name]] <- plots
+}
+
+
+# Saving the generated plots ----------------------------------------------------
+for (proj_name in names(all_plots)) {
+  dir.create(file.path("plots", proj_name), recursive = TRUE, showWarnings = FALSE)
+  
+  proj_plots <- all_plots[[proj_name]]
+  
+  for (plot_name in names(proj_plots)) {
+    ggsave(
+      filename = file.path("QC_UMAP_Plots", proj_name, paste0(plot_name, ".pdf")),
+      plot = proj_plots[[plot_name]],
+      width = 5,
+      height = 4,
+      dpi = 300
+    )
+  }
+}
+
+```
+
+#14 plot qc density from multiple ArchR project
+```{r}
+# Define the function
+plot_qc_density_multi_project <- function(project_paths, output_base_dir = "QC_Plots") {
+  
+  for (proj_path in project_paths) {
+    # Load the project
+    proj <- loadArchRProject(proj_path)
+    message("Loaded project: ", proj_path)
+
+    # Extract sample names
+    samples <- unique(proj$Sample)
+    
+    # Output directory per project
+    proj_name <- basename(normalizePath(proj_path))
+    plot_dir <- file.path(output_base_dir, proj_name)
+    dir.create(plot_dir, showWarnings = FALSE, recursive = TRUE)
+
+    # Generate plots
+    plots <- lapply(samples, function(s) {
+      cells <- rownames(getCellColData(proj))[proj$Sample == s]
+      df <- getCellColData(proj, select = c("log10(nFrags)", "TSSEnrichment"))[cells, ]
+      
+      ggPoint(
+        x = df[, 1], 
+        y = df[, 2], 
+        colorDensity = TRUE,
+        continuousSet = "sambaNight",
+        xlabel = "Log10 Unique Fragments",
+        ylabel = "TSS Enrichment",
+        xlim = c(log10(500), quantile(df[, 1], probs = 0.99, na.rm = TRUE)),
+        ylim = c(0, quantile(df[, 2], probs = 0.99, na.rm = TRUE))
+      ) + 
+        ggtitle(s) +
+        geom_hline(yintercept = 6, lty = "dashed") + 
+        geom_vline(xintercept = 3, lty = "dashed")
+    })
+
+    # Save plots
+    for (i in seq_along(samples)) {
+      ggsave(
+        filename = file.path(plot_dir, paste0("QC_DensityPlots/QC_FragmentCountvsTSS_", samples[i], ".pdf")),
+        plot = plots[[i]],
+        dpi = 300, width = 5, height = 4
+      )
+    }
+  }
+}
+
+
+
+# Density Plot ploting steps-------------------------------------------------------
+# List of ArchR project directories
+archr_projects<-c(
+  "ArchRProject_DimReduction_no_Harmony_from_filteredmethod1/",
+  "ArchRProject_DimReduction_WITH_Harmony_from_filteredmethod1/",
+  "ArchRProject_DimReduction_no_Harmony_from_filteredmethod2/",
+  "ArchRProject_DimReduction_WITH_Harmony_from_filteredmethod2/"
+)
+
+# Run the wrapper function
+plot_qc_density_multi_project(archr_projects)
+
+
+```
+
+
+
+```{r}
+# Load the TE accessibility matrix from ArchR
+te_se <- getMatrixFromProject(hsc_aging_te, useMatrix = "TE_matrix")
+head(rowRanges(te_se))
+mcols(rowRanges(te_se))
+
+te_rownames <- rownames(te_se)
+head(te_rownames)
+```
+
+
+```{r}
+plotEmbedding(
+  ArchRProj = hsc_aging_te,
+  colorBy = "TE_Matrix",  # ✅ use your matrix name here
+  name = "L1HS_1234_chr1",  # ✅ must exactly match a rowname in that matrix
+  embedding = "UMAP"
+)
+
+
+```
+#-#_#_#_#_#_#_#_#_#
+```{bash}
+zcat rmsk_mm10.txt.gz | grep -E 'LINE|SINE|LTR|Retroposon' | cut -f6-8,11 >te.bed
+cat te.bed | head
+```
+#_#_#_#
+```{r}
+library(rtracklayer)
+
+# Import BED file
+te_bed <- import("te.bed")
+
+# Check if the name column is present
+head(mcols(te_bed))
+
+```
+
+```{r}
+names(te_bed) <- paste0(te_bed$name, "_", seqnames(te_bed), ":", start(te_bed), "-", end(te_bed))
+
+```
+
+```{r}
+# Ensure seqlevels are in UCSC style
+library(GenomeInfoDb)
+seqlevelsStyle(te_bed) <- "UCSC"
+
+# Filter to chromosomes in Arrow files
+te_bed<- te_bed[seqnames(te_bed) %in% chroms]
+te_bed
+```
+
+
+```{r}
+#hsc_aging_te2 <- addFeatureMatrix(
+ # input = hsc_aging,
+  #regions = te_bed,
+  #name = "TE_Matrix"  # or another name
+#)
+
+hsc_aging_te2<-addFeatureMatrix(
+  input = hsc_aging,
+  matrixName = "TE_matrix",
+  features = te_bed,
+  force = TRUE
+)
+```
+
+```{r}
+#confirm rownames
+te_se <- getMatrixFromProject(hsc_aging_te2, useMatrix = "TE_matrix")
+
+# Now you should see meaningful rownames
+head(rownames(te_se))
+
+```
+
+# redo Get TE annotation file and convert to BED file
+
+```{r}
+library(rtracklayer)
+# Import RepeatMasker .bed file with TE name in 4th column
+te_bed <- import("te.bed")  # rtracklayer auto-parses BED
+
+# Check metadata (should include $name column)
+head(mcols(te_bed))
+
+```
+
+```{r}
+# get valid chromosome from ArrowFiles
+arrow_file <- "/scratch4/mjung9/ryuda1/RY35_scATAC-seq_Analysis/ATAC_preprocessing_2025-06-18/hsc_aging_proj/ArrowFiles/RY46.arrow"
+arrow_h5_structure <- h5ls(arrow_file)
+
+# Get chromosomes from Fragments group
+chroms <- unique(arrow_h5_structure$name[arrow_h5_structure$group == "/Fragments"])
+print(chroms)
+
+# Filter to chromosomes in Arrow files
+te_bed<- te_bed[seqnames(te_bed) %in% chroms]
+te_bed
+
+# Check metadata (should include $name column)
+head(mcols(te_bed))
+```
+
+```{r}
+# If your BED had names
+has_name <- "name" %in% colnames(mcols(te_bed))
+
+names(te_bed) <- if (has_name) {
+  paste0(te_bed$name, "_", seqnames(te_bed), ":", start(te_bed), "-", end(te_bed))
+} else {
+  paste0(seqnames(te_bed), ":", start(te_bed), "-", end(te_bed))
+}
+
+names(te_bed) <- paste0(seqnames(te_bed), ":", start(te_bed), "-", end(te_bed))
+names(te_bed) <- paste0(te_bed$name, "_", seqnames(te_bed), ":", start(te_bed), "-", end(te_bed))
+
+te_bed
+
+
+```
+
+```{r}
+hsc_aging_te <- addFeatureMatrix(
+  input = hsc_aging,
+  features = te_bed,
+  matrixName = "TE_matrix",
+  force =TRUE
+)
+
+```
+
+```{r}
+te_se <- getMatrixFromProject(hsc_aging_te, useMatrix = "TE_matrix")
+head(rownames(te_se))  # Should show clean TE names
+
+gr <- rowRanges(te_se)
+
+# Check what metadata is available
+head(mcols(gr))
+
+# Build rownames manually
+rownames(te_se) <- paste0(seqnames(gr), ":", start(gr), "-", end(gr))
+# OR if a $name field exists:
+rownames(te_se) <- paste0(gr$name, "_", seqnames(gr), ":", start(gr), "-", end(gr))
+
+head(rownames(te_se))
+
+```
+
+```{r}
+getFeatures(hsc_aging_te, useMatrix = "TE_matrix")
+
+```
+
+```{r}
+plotEmbedding(
+  ArchRProj = hsc_aging_te,
+  colorBy = "TE_matrix",             # ✅ must match matrix name
+  name =  "MERVL_2A-int",  # must match an actual rowname in TE_matrix
+  embedding = "UMAP"
+)
+
+```
+We then focus on the the ArchR Project that has been filtered based on Method 2 and went through the Harmony batch correction. In this case the atac_proj_DimRed_WITH_Harmony_filtered2 for a further analysis will be renamed and stored in a new directory named as hsc_aging
+
+#15 further downstream preprocessing for the project filtered with method 2 and harmony batch correction
+```{r}
+# load the project and assign different directory to avoid overriding the original version
+
+hsc_aging<-loadArchRProject('ArchRProject_DimReduction_WITH_Harmony_from_filteredmethod2')
+hsc_aging<-saveArchRProject(hsc_aging, outputDirectory='hsc_aging_proj', load=T)
+  
+```
+a working on metadata for condition of treatment
+```{r}
+# add metada of Old alcohol and Old control into the hsc_aging project
+# for all cells in project
+cell_meta<-getCellColData(hsc_aging)
+# create condition vector based on sample
+condition_vector<- ifelse(cell_meta$Sample == "RY41", "Old alcohol",
+                          ifelse(cell_meta$Sample == "RY46", "Old control", NA))
+
+# Add the Condition back to the project
+hsc_aging <- addCellColData(
+  ArchRProj = hsc_aging,
+  data = condition_vector,
+  cells = rownames(cell_meta),
+  name = "Condition",
+  force = TRUE
+)
+
+# sanity check
+table(hsc_aging$Condition, hsc_aging$Sample)
+"Condition" %in% colnames(getCellColData(hsc_aging)) # to check if the column is added and it should be TRUE
+table(hsc_aging$Condition) # check number of cells per condition
+table(Sample = hsc_aging$Sample, Condition = hsc_aging$Condition) # to check if each sample maps to each condition
+
+# now, ensure row-level correctness to ensure if each cell correspond to correct condition
+cell_meta_for_checking <-getCellColData(hsc_aging)
+condition_expected <- ifelse(cell_meta_for_checking$Sample == "RY41", "Old alcohol",
+                          ifelse(cell_meta$Sample == "RY46", "Old control", NA))
+# compare to what's stored in the project
+all(hsc_aging$Condition == condition_expected)
+
+# Last is to to check if visually correct
+plotEmbedding(
+  ArchRProj = hsc_aging,
+  colorBy = "cellColData",
+  name = "Condition"
+)
+```
+
+# 16 Determine marker genes of each clusters
+In the creation of ArrowFiles, we set addGeneScoreMat as TRUE and therefore, the genescore has been added in the project. 
+
+```{r}
+markersGS <- getMarkerFeatures(
+    ArchRProj = hsc_aging, 
+    useMatrix = "GeneScoreMatrix", 
+    groupBy = "Clusters",
+    bias = c("TSSEnrichment", "log10(nFrags)"),
+    testMethod = "wilcoxon"
+)
+```
+#a heatmap genescores of selected marker genes
+```{r}
+markerList <- getMarkers(markersGS, cutOff = "FDR <= 0.05 & Log2FC >= 0.58")
+
+markerGenes<-c("Slamf1","Procr", "Mecom", "Meis1", "Pdzk1ip1", "Mpl", "Hlf", "Adgrl4", "Spns2", "Ctla2a","Mn1", "Gm5111", "Ccl3", "Il12a", "Bcl2l11", "Flt3", "Wfdc17", "Notch1", "Ly86", "Clec12a", "Siglech", "Slpi", "Pld4", "Nucb2", "Tmem229b", "Kif11", "Aurkb", "Pbk", "Nusap1", "Selp", "Ifitm1", "Hlf", "Cd48", "Gata1", "Gata2", "Itga2b", "Itgb3", "Pf4")
+heatmapGS <- markerHeatmap(
+  seMarker = markersGS, 
+  cutOff = "FDR <= 0.05 & Log2FC >= 0.58", 
+  labelMarkers = markerGenes,
+  transpose = TRUE
+)
+
+heatmapGS
+plotPDF(heatmapGS, name = "2025-06-29_GeneScore-Heatmap", width = 8, height = 6, ArchRProj = hsc_aging, addDOC = FALSE)
+## Plotting ComplexHeatmap!
+```
+
+#b Plot browser track of selected gene comparing alcohol vs control in total data
+```{r}
+plot <- plotBrowserTrack(
+    ArchRProj = hsc_aging, 
+    groupBy = "Condition", 
+    geneSymbol = "Cebpb", 
+    upstream = 10000,
+    downstream = 10000
+)
+
+grid::grid.newpage()
+grid::grid.draw(plot$Cebpb)
+```
+#c Plot browser track of selected gene on each cluster
+```{r}
+plot <- plotBrowserTrack(
+    ArchRProj = hsc_aging, 
+    groupBy = "Clusters", 
+    geneSymbol = "Cebpb", 
+    upstream = 10000,
+    downstream = 10000
+)
+
+grid::grid.newpage()
+grid::grid.draw(plot$Cebpb)
+```
+#d ploting a specific gene in browser track for a particular cluster
+```{r}
+# Create a new column combining cluster and condition
+hsc_aging$ClusterCondition <- paste0(hsc_aging$Clusters, "_", hsc_aging$Condition)
+
+useGroups <- c("C5_Old control", "C5_Old alcohol")
+
+c5 <- plotBrowserTrack(
+  ArchRProj = hsc_aging,
+  groupBy = "ClusterCondition",
+  useGroups = useGroups,
+  geneSymbol = "Fos",  
+  upstream = 10000,
+  downstream = 10000
+)
+grid::grid.newpage()
+grid::grid.draw(c5$Fos)
+```
+
+
+```{r}
+library(ggplot2)
+library(viridis)
+library(cowplot)
+#hscGenes<-c("Slamf1","Procr", "Mecom", "Meis1", "Pdzk1ip1", "Mpl", "Hlf", "Fos")
+hsc_aging<-addImputeWeights(hsc_aging)
+
+# Plot marker gene accessibility using GeneScoreMatrix
+p <- plotEmbedding(
+  ArchRProj = hsc_aging, 
+  colorBy = "GeneScoreMatrix", 
+  name = markerGenes, 
+  embedding = "UMAP",
+  imputeWeights = getImputeWeights(hsc_aging),
+  returnPlotList = TRUE  # Required to access ggplot objects
+)
+
+# Apply viridis scale and clean aesthetics
+p2 <- lapply(p, function(x){
+  x +
+    scale_color_viridis_c(option = "D", direction = 1) +
+    guides(color = FALSE, fill = FALSE) +
+    theme_ArchR(baseSize = 6.5) +
+    theme(
+      plot.margin = unit(c(0, 0, 0, 0), "cm"),
+      axis.text.x = element_blank(),
+      axis.ticks.x = element_blank(),
+      axis.text.y = element_blank(),
+      axis.ticks.y = element_blank()
+    )
+})
+
+# Combine the list of plots into a grid
+p2_combined <- do.call(cowplot::plot_grid, c(list(ncol = 3), p2))
+
+# Print the combined plot
+print(p2_combined)
+
+# Save the combined plot
+ggsave("plot.pdf", plot = p2_combined, width = 8, height = 7)
+
+```
+```{r}
+hsc_platelet_bias_genes<-c("Vwf", "Itga2", "Itga2b", "Pf4", "Itgb3")
+plotHSCplateletbias<- plotEmbedding(
+  ArchRProj = hsc_aging, 
+  colorBy = "GeneScoreMatrix", 
+  name = hsc_platelet_bias_genes, 
+  embedding = "UMAP",
+  quantCut = c(0.01, 0.95),
+  imputeWeights = getImputeWeights(hsc_aging),
+  returnPlotList = TRUE  # Required to access ggplot objects
+)
+```
+The next step is to start adding TE annotation as AddFeatureMarker as has been done in https://www.cell.com/immunity/fulltext/S1074-7613(24)00321-2#mmc1
+#---------------------------------------------
+
+# Save and load as a new project before begin
+```{r}
+hsc_aging2<-saveArchRProject(hsc_aging, outputDirectory='hsc_aging_proj', load=T)
+```
+
+#17 Adding TE in the analysis
+# Save and load as a new project before begin
+```{r}
+hsc_aging_te<-saveArchRProject(hsc_aging2, outputDirectory='hsc_aging__te_proj', load=T)
+```
+#Get TE annotation file and convert to BED file
+```{r}
+# UCSC Table Browser export for mm10 RepeatMasker
+url <- "http://hgdownload.soe.ucsc.edu/goldenPath/mm10/database/rmsk.txt.gz"
+# Download and read
+download.file(url, destfile = "rmsk_mm10.txt.gz")
+
+rmsk <- read.table("rmsk_mm10.txt.gz", header = FALSE, sep = "\t", stringsAsFactors = FALSE)
+colnames(rmsk)[c(6,7,8,11,10,12,13)] <- c("chrom", "start", "end", "repName", "strand", "repClass", "repFamily")
+
+# Create GRanges object
+library(GenomicRanges)
+te_gr<- GRanges(
+  seqnames = rmsk$chrom,
+  ranges = IRanges(start = rmsk$start + 1, end = rmsk$end),
+  strand = rmsk$strand,
+  repName = rmsk$repName,
+  repClass = rmsk$repClass,
+  repFamily = rmsk$repFamily
+)
+
+# Find the conserved TE family and class
+# Optional: remove unclassified or unknown entries
+rmsk_clean <- rmsk[!rmsk$repClass %in% c("Simple_repeat", "Low_complexity", "Unknown", "DNA?", "RC?", "SINE?", "LINE?", "LTR?"), ]
+# Get unique combinations of Class × Family, with counts
+library(dplyr)
+te_summary <- rmsk_clean %>%
+  count(repClass, repFamily, sort = TRUE)
+selected_family <- c("L1", "Alu", "ERVL-MaLR", "B4", "B2", "ERVK", "MIR", "ERVL", "hAT-Charlie", "ERV1", "L2", "ID", "Satellite", "TcMar-Tigger", "CR1", "hAT-Tip100", "hAT-Blackjack", "hAT", "Gypsy", "TcMar-Tc2", "RTE-X", "Deu", "MULE-MuDR", "RTE-BovB", "Helitron", "PiggyBac", "MuDR", "Dong-R4", "hAT-Ac", "TcMar", "5S-Deu-L2", "tRNA-RTE", "TcMar-Pogo", "hAT-Tag1", "tRNA-Deu", "PIF-Harbinger", "I-Jockey", "TcMar-Tc1", "Kolobok", "Merlin", "centr", "Crypton")
+
+subsetTE<-te_summary %>% filter(repFamily %in% selected_family) # subset based on selected TE family above
+TEclass<-subsetTE$repClass %>% unique()
+
+# filter by family
+te_gr_family<- te_gr[te_gr$repFamily %in% selected_family]
+
+# filter by class
+te_gr_class<- te_gr[te_gr$repClass %in% TEclass]
+```
+
+
+# Using TE Bed
+```{bash}
+zcat rmsk_mm10.txt.gz | grep -E 'LINE|SINE|LTR|Retroposon' | cut -f6-8,11 >te.bed
+cat te.bed | head
+
+```
+
+```{R}
+library(rtracklayer)
+
+# Import BED file
+te_bed <- import("te.bed")
+
+# Check if the name column is present
+head(mcols(te_bed))
+
+names(te_bed) <- paste0(te_bed$name, "_", seqnames(te_bed), ":", start(te_bed), "-", end(te_bed))
+
+# Ensure seqlevels are in UCSC style
+library(GenomeInfoDb)
+seqlevelsStyle(te_bed) <- "UCSC"
+
+# Filter to chromosomes in Arrow files
+te_bed<- te_bed[seqnames(te_bed) %in% chroms]
+te_bed
+
+
+```
+
+After creating TE genomic ranges, it is important to make sure that both TE genome annotation and the ArchR Project use the same chromosome name and without chromosome contigs and mitochondrial chromosome. We need only the normal chromosome. Therefore, we have to check the compatibility of both
+```{r}
+# get valid chromosome from ArrowFiles
+arrow_file <- "/scratch4/mjung9/ryuda1/RY35_scATAC-seq_Analysis/ATAC_preprocessing_2025-06-18/hsc_aging_te_proj/ArrowFiles/RY46.arrow"
+arrow_h5_structure <- h5ls(arrow_file)
+
+# Get chromosomes from Fragments group
+chroms <- unique(arrow_h5_structure$name[arrow_h5_structure$group == "/Fragments"])
+print(chroms)
+
+# Ensure seqlevels are in UCSC style
+library(GenomeInfoDb)
+seqlevelsStyle(te_gr) <- "UCSC"
+
+# Filter to retain chromosomes present only in Arrow files
+te_gr<- te_gr[seqnames(te_gr) %in% chroms]
+te_gr
+
+# get TE family name
+te_names<-unique(te_gr$repName)
+
+# get TE family name
+te_class_names<-unique(te_gr$repClass)
+
+```
+
+# Add TE GRanges into Matrix
+```{r}
+### I blocked this function just in case if I need later in the future
+#hsc_aging_te <- addPeakSet(
+ # ArchRProj = hsc_aging_te,
+  #peakSet = te_gr,  # or te_gr_collapsed if you're collapsing
+  #force = TRUE
+#)
+#hsc_aging_te<-addPeakMatrix(hsc_aging_te)
+
+#hsc_aging_te<-addFeatureMatrix(
+ # input = hsc_aging_te,
+  #matrixName = "TE_matrix",
+  #features = te_gr,
+  #force = TRUE
+#)
+```
+
+# Add TE GRanges from BED into Matrix
+```{r}
+hsc_aging_te<-addFeatureMatrix(
+  input = hsc_aging_te,
+  matrixName = "TE_matrix2",
+  features = te_bed,
+  force = TRUE
+)
+```
+```{r}
+hsc_aging_te<-addImputeWeights(hsc_aging_te)
+```
+
+# Identify Marker TE
+```{r}
+markerTE <- getMarkerFeatures(
+    ArchRProj = hsc_aging_te, 
+    useMatrix = "TE_matrix2", 
+    groupBy = "Clusters",
+  bias = c("TSSEnrichment", "log10(nFrags)"),
+  testMethod = "wilcoxon"
+)
+```
+# cross-checking to see how many TEs have useful count 
+```{r}
+#check how many TEs among 5 million TE locuses are actually having considerable count.
+TE_mat <- getMatrixFromProject(hsc_aging_te, useMatrix = "TE_matrix2")
+summary(rowSums(assay(TE_mat)))
+table(rowSums(assay(TE_mat)) >= 50)
+table(rowSums(assay(TE_mat)) >= 100)
+```
+since there are more than 90% TE locuses have very low reads, I will try to remove those non-useful locuses to avoid getMarkerFeatures crash
+# TE filtering, matrix re-creation, and TE marker identification
+```{r}
+#TE_mat <- getMatrixFromProject(hsc_aging_te, useMatrix = "TE_matrix2")
+
+# Filter to TEs with at least 50 counts
+keep_tes <- rowSums(assay(TE_mat)) >= 50
+sum(keep_tes)  # how many survive?
+
+# Get row names of those TEs
+keep_tes_names <- rownames(TE_mat)[keep_tes]
+
+# Keep TE that has count at least 50
+counts <- assay(TE_mat)
+te_totals <- rowSums(counts)  # total counts per TE
+summary(te_totals)
+keep_rows <- te_totals >= 50
+sum(keep_rows)  # how many TEs pass?
+
+#extract corresponding genomic regions
+gr <- rowRanges(TE_mat)   # the genomic ranges of the TEs
+filtered_gr <- gr[keep_rows]
+
+#save to BED 
+library(rtracklayer)
+export(filtered_gr, con = "repeatmasker_filtered_counts20.bed", format = "BED")
+
+names(filtered_gr) <- paste0(filtered_gr$name)
+# Ensure seqlevels are in UCSC style
+library(GenomeInfoDb)
+seqlevelsStyle(te_bed) <- "UCSC"
+
+hsc_aging_te<-addFeatureMatrix(
+  input = hsc_aging_te,
+  matrixName = "TE_matrix2_filtered",
+  features = filtered_gr,
+  force = TRUE
+)
+
+markerTE <- getMarkerFeatures(
+    ArchRProj = hsc_aging_te, 
+    useMatrix = "TE_matrix2_filtered", 
+    groupBy = "Clusters",
+  bias = c("TSSEnrichment", "log10(nFrags)"),
+  testMethod = "wilcoxon"
+)
+```
+```{r}
+markerList <- getMarkers(markerTE, cutOff = "FDR <= 0.05 & Log2FC >= 0.58")
+markerList
+```
+# TE marker heatmap
+```{r}
+heatmapTE <- markerHeatmap(
+  seMarker = markerTE, 
+  cutOff = "FDR <= 0.01 & Log2FC >= 2",
+  transpose = TRUE
+)
+draw(heatmapTE, heatmap_legend_side = "bot", annotation_legend_side = "bot")
+```
+# Visualize track of the specific differentially accessible TE
+```{r}
+region_gr <- GRanges("chr6", IRanges(30251007, 30254533))
+
+plotTE<-plotBrowserTrack(
+  ArchRProj = hsc_aging_te,
+  groupBy = "Clusters",  # or "Condition"
+  useMatrix = "TE_matrix2_filtered",
+  region =region_gr  # replace with TE locus you care about,
+)
+
+grid::grid.newpage()
+grid::grid.draw(plotTE)
+```
+
+```{r}
+C5_OAvsOC_TE_test<-getMarkerFeatures(
+  ArchRProj = hsc_aging_te,
+  useMatrix = "TE_matrix2_filtered",
+  groupBy = "ClusterCondition",
+  testMethod = "wilcoxon",
+  bias = c("TSSEnrichment", "log10(nFrags)"),
+  useGroups = "C5_Old alcohol",
+  bgdGroups = "C5_Old control"
+)
+
+```
+```{r}
+plot<-plotMarkers(seMarker = C5_OAvsOC_TE_test, name = "C5_Old alcohol", cutOff = "FDR <= 1 & abs(Log2FC) >= 1", plotAs = "MA")
+
+plot
+
+```
+
+
+```{r}
+# save and reload them
+hsc_aging_te<-saveArchRProject(hsc_aging_te, outputDirectory = getOutputDirectory(ArchRProj = hsc_aging_te), load = TRUE)
+```
+
+#---------------------------------------------------------------------------------------------------
+#18 Peak Calling
+
+```{r}
+Sys.getenv("PATH")
+system("which macs2")
+system("macs2 --version")
+system("pip --version")
+system("python3 --version")
+
+```
+
+first install MACS2 in the R studio cache to allow MACS2 to be detected by ArchR function
+```{bash}
+python3 -m ensurepip --user
+python3 -m pip install --user MACS2
+
+```
+```{r}
+if (!requireNamespace("BSgenome.Mmusculus.UCSC.mm10", quietly = TRUE)) {
+    BiocManager::install("BSgenome.Mmusculus.UCSC.mm10")
+}
+library(BSgenome.Mmusculus.UCSC.mm10)
+
+```
+
+
+```{r}
+hsc_aging_te <- addGroupCoverages(
+  ArchRProj = hsc_aging_te,
+  groupBy = "Clusters"
+)
+
+```
+
+```{bash}
+macs2 --version
+```
+We do a peak calling
+```{r}
+pathToMacs2 <- findMacs2()
+
+hsc_aging_te<-addReproduciblePeakSet(
+  ArchRProj = hsc_aging_te,
+  groupBy = "Clusters",
+  pathToMacs2 = pathToMacs2,
+  threads = 1,
+  force = TRUE
+)
+```
+save the project containing macs2-called peaks
+```{r}
+hsc_aging_te<-saveArchRProject(ArchRProj = hsc_aging_te, outputDirectory = "hsc_aging_te_proj", load = T)
+```
+# Add peaks into matrix
+```{r}
+hsc_aging_te_with_peak<-saveArchRProject(ArchRProj = hsc_aging_te, outputDirectory = "hsc_aging_te__with_peak_proj", load = T)
+```
+
+```{r}
+hsc_aging_te_with_peak<-addPeakMatrix(hsc_aging_te_with_peak)
+getAvailableMatrices(hsc_aging_te_with_peak)
+```
+
+```{r}
+hsc_aging_te_with_peak<-saveArchRProject(ArchRProj = hsc_aging_te_with_peak, outputDirectory = "hsc_aging_te__with_peak_proj", load = T)
+```
+
+# Identify marker peaks
+```{r}
+markerPeaks<-getMarkerFeatures(
+  ArchRProj = hsc_aging_te_with_peak,
+  useMatrix = "PeakMatrix",
+  groupBy = "Clusters", 
+  bias = c("TSSEnrichment", "log10(nFrags)"),
+  testMethod = "wilcoxon"
+)
+```
+```{r}
+heatmapPeaks <- markerHeatmap(
+  seMarker = markerPeaks, 
+  cutOff = "FDR <= 0.05 & Log2FC >= 1",
+  transpose = TRUE
+)
+
+heatmapPeaks
+
+```
+
+```{r}
+peakBrowser<-plotBrowserTrack(
+  ArchRProj = hsc_aging_te_with_peak,
+  groupBy = "Clusters",
+  geneSymbol = c("Slamf1", "Procr", "Selp", "Mecom", "Neo1", "Itgam", "Cd48"),
+  features = getMarkers(markerPeaks, cutOff = "FDR <= 0.05 & Log2FC >= 1", returnGR = TRUE) ["C5"],
+  upstream = 50000,
+  downstream = 50000
+)
+grid::grid.newpage()
+grid::grid.draw(peakBrowser$Itgam)
+
+```
+
+From the cellColData column ClusterCondition, we have group information of cluster connected to each experimental condition. This information is important if I want to do pair-wise test comparing a alcohol vs control in a specific cluster
+
+For example, now, I want to compare the differential peaks between alcohol vs control in cluster 5 and 6, potentially identified as HSC subsets
+
+```{r}
+hsc_aging_te2<-saveArchRProject(ArchRProj = hsc_aging_te, outputDirectory = "hsc_aging_te2_proj", load = T)
+```
+
+# Peak calling based on cluster-samples
+```{r}
+if (!requireNamespace("BSgenome.Mmusculus.UCSC.mm10", quietly = TRUE)) {
+    BiocManager::install("BSgenome.Mmusculus.UCSC.mm10")
+}
+library(BSgenome.Mmusculus.UCSC.mm10)
+
+hsc_aging_te2 <- addGroupCoverages(
+  ArchRProj = hsc_aging_te2,
+  groupBy = "ClusterCondition"
+)
+
+pathToMacs2 <- findMacs2()
+
+hsc_aging_te2<-addReproduciblePeakSet(
+  ArchRProj = hsc_aging_te2,
+  groupBy = "ClusterCondition",
+  pathToMacs2 = pathToMacs2,
+  threads = 1,
+  force = TRUE
+)
+```
+
+# Pairwise test for peaks
+```{r}
+C5_OAvsOC_peaks<-getMarkerFeatures(
+  ArchRProj = hsc_aging_te_with_peak,
+  useMatrix = "PeakMatrix",
+  groupBy = "ClusterCondition", # this is to specify which column the group comparison contains
+  testMethod = "wilcoxon",
+  bias = c("TSSEnrichment", "log10(nFrags)"),
+  useGroups = "C5_Old alcohol", # this specifies the first group to be compared
+  bgdGroups = "C5_Old control", # this specifies the second group to be compared
+)
+```
+
+```{r}
+pma <- plotMarkers(seMarker =C5_OAvsOC_peaks, name = "C5_Old alcohol", cutOff = "FDR <= 0.1 & abs(Log2FC) >= 0.58", plotAs = "MA")
+pma
+
+```
+
+
+#session info
+```{r}
+sessionInfo()
+```
+
