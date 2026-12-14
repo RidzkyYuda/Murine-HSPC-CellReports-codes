@@ -1,0 +1,263 @@
+---
+title: "R Notebook"
+output: html_notebook
+---
+
+This is an [R Markdown](http://rmarkdown.rstudio.com) Notebook. When you execute code within the notebook, the results appear beneath the code. 
+
+Try executing this chunk by clicking the *Run* button within the chunk or by placing your cursor inside it and pressing *Cmd+Shift+Enter*. 
+
+```{r}
+plot(cars)
+```
+
+---
+title: "R Notebook"
+output: html_notebook
+editor_options: 
+  chunk_output_type: inline
+---
+
+This is an [R Markdown](http://rmarkdown.rstudio.com) Notebook. When you execute code within the notebook, the results appear beneath the code. 
+
+Try executing this chunk by clicking the *Run* button within the chunk or by placing your cursor inside it and pressing *Cmd+Shift+Enter*. 
+#install dependencies
+```{r}
+for(pkg in c("ggplot2", "dplyr","tidygraph","enrichplot","GOSemSim","ReactomePA",
+             "GenomicFeatures","GenomicAlignments","ggpubr","gplots","DESeq2",
+             "apeglm","EnhancedVolcano","pheatmap","RColorBrewer","dplyr","maditr",
+             "xlsx","GeneStructureTools","org.Mm.eg.db","DOSE","annotables","pathview","clusterProfiler",
+             "AnnotationHub","ensembldb","annotables","svglite", "edgeR")){
+  library(pkg, character.only = TRUE)
+}
+library(edgeR)
+library(tidygraph)
+library(enrichplot)
+library(GOSemSim)
+library("ReactomePA")
+library("GenomicFeatures")
+library(GenomicAlignments)
+library(ggplot2)
+library(ggpubr)
+library(DESeq2)
+library(apeglm)
+library(EnhancedVolcano)
+library(pheatmap)
+library(RColorBrewer)
+library(dplyr)
+library(maditr)
+library(xlsx)
+library(GeneStructureTools)
+library(org.Mm.eg.db)
+library(DOSE)
+library(annotables)
+library("biomaRt")
+library(pathview)
+library(clusterProfiler)
+library(AnnotationHub)
+library(ensembldb)
+library("biomaRt")
+library(annotables)
+```
+
+```{r}
+#read sample information
+coldata<-as.data.frame(read.table("Sample_metadata_v7.txt", row.names = 1))
+coldata
+colnames(coldata)<-coldata[1,] #convert the first row as header
+coldata
+coldata<-coldata[-1,] #delete the first row that is used as header
+coldata
+```
+
+```{r}
+#read the TE count matrix data generated from TEtranscripts
+countdata<- as.matrix(read.table("TEreads.txt", header = TRUE, row.names=1))
+head(countdata,3)
+```
+
+```{r}
+#seqdata <- read.delim("TEreads.txt", stringsAsFactors = F)
+head(seqdata)
+```
+
+```{r}
+#remove unecessary part of the column names to shorthen the name of library to sample name
+#colnames(countdata)<-substr(colnames(countdata), 1,10)
+head(countdata)
+```
+
+```{r}
+# check if the new column names are the same as in the sample information
+colnames(countdata)==sampleinfo$sampleName
+
+```
+
+# Filter low expressed genes using cpm function from EdgeR package
+```{r}
+library(edgeR)
+```
+
+```{r}
+# Obtain CPMs
+myCPM <- cpm(countdata)
+head(myCPM)
+```
+
+```{r}
+# Which values in myCPM are greater than 1
+thresh<- myCPM >5
+
+
+# this produce a logical matrix with TRUE or FALSE
+head(thresh)
+```
+```{r}
+
+```
+
+
+```{r}
+# Keep the genes that have at least 2 TRUEs in each row of thresh
+keep<-rowSums(thresh) >=2
+summary(keep)
+```
+```{r}
+# Subset the rows of countdata to keep the more highly expressed genes
+newcountdata<-countdata[keep,]
+dim(countdata)
+```
+```{r}
+dim(newcountdata)
+```
+```{r}
+# check if our cpm threshold 0.5 correspond to 10-15 reads
+#look at the first sample
+plot(myCPM[,1], countdata[,1], xlab="CPM", ylab="Raw count", main=colnames(myCPM)[1])
+#abline(v=0.5)
+```
+```{r}
+# limit the x and y axis so that we can actually look to see what is happening in the smaller counts
+plot(myCPM[,1], countdata[,1], xlab="CPM", ylab="Raw count", main=colnames(myCPM)[1], ylim=c(0,30), xlim=c(0,2))
+
+```
+
+```{r}
+#INSPECT if the column name of countdata has the same naming as in rowname of metadata
+all(rownames(coldata) %in% colnames(newcountdata)) 
+```
+
+# Run DESeq2 analysis
+```{r}
+#construct Full DESEqdata object from the matrix of counts and the metadata table,
+DESeqDataTable <- DESeqDataSetFromMatrix(countData=round(newcountdata), 
+                                       colData=coldata, 
+                                       design=~Group)
+DESeqDataTable
+```
+
+```{r}
+DESeqDataTable$Group <- relevel(DESeqDataTable$Group, ref = "Control")
+```
+
+
+```{r}
+#Running DESEq2 from DESEq object 
+dds<-DESeq(DESeqDataTable, test = "LRT", reduced = ~1)
+
+```
+
+# DESeq2 statistical analysis results
+```{r}
+#############Generate results for Alcohol vs Control comparison############
+res <- results(dds, name="Group_Alcohol_vs_Control")
+# check the comparison of groups
+resultsNames(dds)
+```
+# Generate DESeq2 results table for TE ordered by p-value
+```{r}
+# order the results from DESeq2 based on. p-Value
+resOrdered <- res[order(res$pvalue),]
+write.xlsx(resultOrdered, "Alcohol_vs_Control_2023-12-17.xlsx")  
+```
+
+
+```{r}
+# get the lists of differentially expressed TEs based on pvalue 0.05
+sigTE<-rownames(resOrdered[resOrdered$pvalue <= 0.05,],)
+length(sigTE)
+sigTE
+```
+
+```{r}
+# subset only the upregulated TE > 0.5 log2fold change
+UpregulatedTE <- subset(resOrdered, pvalue < 0.05) %>% 
+  subset(log2FoldChange >0.5)
+UpregulatedTE
+```
+
+```{r}
+# write results into an Excel file
+write.xlsx(as.data.frame(UpregulatedTE), 
+          file="UpregulatedTElists.xlsx")
+```
+
+
+# Visualization of differentially expressed TEs using 
+```{r}
+#Volcano plot visualization
+volcano<-EnhancedVolcano(resA1,
+                         lab = rownames(resA1),
+                         x = 'log2FoldChange',
+                         y = 'pvalue', title = 'Alcohol vs Control DEGs',
+                         pCutoff =0.05,
+                         FCcutoff = 0.3,
+                         pointSize =2,
+                         labSize =3,
+                         xlim = c(-5, 5),
+                         ylim = c(0,3),col=c('grey', 'green', 'blue', 'red'),
+                         colAlpha = 0.7,
+                         boxedLabels = T,
+                         drawConnectors = T
+)
+print(volcano)
+```
+
+# Extract normalized read counts accross the samples
+```{r}
+# do r-log transformation
+ # extract rlog-transformed values into a matrix for heatmap input
+rld<-rlog(DESeqDataTable, blind = F) 
+```
+
+```{r}
+#obtain a lists of upregulated TE Names
+UpregulatedTEnames<-rownames(UpregulatedTE)
+rlog.UpregulatedTE <- rld[UpregulatedTEnames,] %>% assay # subset only log2 normalized counts from UpregulatedTE
+rlog.UpregulatedTE
+```
+
+Heatmap visualization of upregulated TE
+```{r}
+annoColGroup<-coldata[,c("Sample_name","Group")]
+pheatmap(rlog.UpregulatedTE, scale="row",show_rownames = T, 
+         color=colorRampPalette(c("Blue", "white", "red"))(12),
+         annotation_col = coldata[c("Group")], main = "",
+         #labels_row = labels, 
+         #fontsize_row = 3,
+         show_colnames = F, cluster_rows = T,cluster_cols = T)
+
+```
+
+Add a new chunk by clicking the *Insert Chunk* button on the toolbar or by pressing *Cmd+Option+I*.
+
+When you save the notebook, an HTML file containing the code and output will be saved alongside it (click the *Preview* button or press *Cmd+Shift+K* to preview the HTML file). 
+
+The preview shows you a rendered HTML copy of the contents of the editor. Consequently, unlike *Knit*, *Preview* does not run any R code chunks. Instead, the output of the chunk when it was last run in the editor is displayed.
+
+Add a new chunk by clicking the *Insert Chunk* button on the toolbar or by pressing *Cmd+Option+I*.
+
+When you save the notebook, an HTML file containing the code and output will be saved alongside it (click the *Preview* button or press *Cmd+Shift+K* to preview the HTML file). 
+
+The preview shows you a rendered HTML copy of the contents of the editor. Consequently, unlike *Knit*, *Preview* does not run any R code chunks. Instead, the output of the chunk when it was last run in the editor is displayed.
+

@@ -1,0 +1,471 @@
+---
+title: "Transposable element analysis from alcohol-treated huCD34+ bone marrow cells "
+author: Ridzky Yuda, Ph.D.
+output: html_notebook
+editor_options: 
+  chunk_output_type: console
+---
+Description:
+
+huCD34+ in vitro with 0 mM (control) vs 50 mM alcohol in vitro for 2 days. The RNA was extracted and processed by Yeji for RNA-seq by Novogene service
+
+#install dependencies
+```{r}
+for(pkg in c("ggplot2", "dplyr","tidygraph","enrichplot","GOSemSim","ReactomePA",
+             "GenomicFeatures","GenomicAlignments","ggpubr","gplots","DESeq2",
+             "apeglm","EnhancedVolcano","pheatmap","RColorBrewer","dplyr","maditr",
+             "GeneStructureTools","org.Mm.eg.db","DOSE","annotables","pathview","clusterProfiler",
+             "AnnotationHub","ensembldb","annotables","svglite", "edgeR")){
+  library(pkg, character.only = TRUE)
+}
+library(edgeR)
+library(tidygraph)
+library(enrichplot)
+library(GOSemSim)
+library("ReactomePA")
+library("GenomicFeatures")
+library(GenomicAlignments)
+library(ggplot2)
+library(ggpubr)
+library(DESeq2)
+library(apeglm)
+library(EnhancedVolcano)
+library(pheatmap)
+library(RColorBrewer)
+library(dplyr)
+library(maditr)
+#library(xlsx)
+library(GeneStructureTools)
+library(org.Mm.eg.db)
+library(DOSE)
+library(annotables)
+library("biomaRt")
+library(pathview)
+library(clusterProfiler)
+library(AnnotationHub)
+library(ensembldb)
+library("biomaRt")
+library(annotables)
+```
+
+```{r}
+#read sample information
+coldata<-as.data.frame(read.table("Sample_metadata_v7.txt", row.names = 1))
+coldata
+colnames(coldata)<-coldata[1,] #convert the first row as header
+coldata
+coldata<-coldata[-1,] #delete the first row that is used as header
+coldata
+```
+
+```{r}
+#read the TE count matrix data generated from TEtranscripts
+countdata<- as.matrix(read.table("TEreads.txt", header = TRUE, row.names=1))
+head(countdata,3)
+```
+
+```{r}
+#remove unecessary part of the column names to shorthen the name of library to sample name
+#colnames(countdata)<-substr(colnames(countdata), 1,10)
+head(countdata)
+```
+
+
+# Filter low expressed genes using cpm function from EdgeR package
+```{r}
+library(edgeR)
+```
+
+```{r}
+# Obtain CPMs
+myCPM <- cpm(countdata)
+head(myCPM)
+```
+
+```{r}
+# Which values in myCPM are greater than 3
+thresh<- myCPM >3
+
+
+# this produce a logical matrix with TRUE or FALSE
+head(thresh)
+```
+
+```{r}
+# Keep the genes that have at least 2 TRUEs in each row of thresh
+keep<-rowSums(thresh) >=2
+summary(keep)
+```
+```{r}
+# Subset the rows of countdata to keep the more highly expressed genes
+newcountdata<-countdata[keep,]
+dim(countdata)
+```
+
+```{r}
+dim(newcountdata)
+```
+
+```{r}
+#look at the first sample
+plot(myCPM[,1], countdata[,1], xlab="CPM", ylab="Raw count", main=colnames(myCPM)[1])
+abline(v=3)
+```
+
+```{r}
+# limit the x and y axis so that we can actually look to see what is happening in the smaller counts
+plot(myCPM[,1], countdata[,1], xlab="CPM", ylab="Raw count", main=colnames(myCPM)[1], ylim=c(0,30), xlim=c(0,10))
+abline(v=3)
+```
+
+```{r}
+#INSPECT if the column name of countdata has the same naming as in rowname of metadata
+all(rownames(coldata) %in% colnames(newcountdata)) 
+```
+
+# Run DESeq2 analysis
+```{r}
+#construct Full DESEqdata object from the matrix of counts and the metadata table,
+DESeqDataTable <- DESeqDataSetFromMatrix(countData=round(newcountdata), 
+                                       colData=coldata, 
+                                       design=~Group)
+DESeqDataTable
+```
+
+```{r}
+DESeqDataTable$Group <- relevel(DESeqDataTable$Group, ref = "Control")
+```
+
+
+```{r}
+#Running DESEq2 from DESEq object 
+dds<-DESeq(DESeqDataTable, test = "LRT", reduced = ~1)
+
+```
+
+# DESeq2 statistical analysis results
+```{r}
+#############Generate results for Alcohol vs Control comparison############
+res <- results(dds, name="Group_Alcohol_vs_Control")
+# check the comparison of groups
+resultsNames(dds)
+```
+# Generate DESeq2 results table for TE ordered by p-value
+```{r}
+# order the results from DESeq2 based on. p-Value
+resOrdered <- res[order(res$pvalue),]
+write.xlsx(resOrdered, "Alcohol_vs_Control_2023-12-17.xlsx")  
+```
+
+
+```{r}
+# get the lists of differentially expressed TEs based on pvalue 0.05
+sigTE<-rownames(resOrdered[resOrdered$pvalue <= 0.05,],)
+length(sigTE)
+sigTE
+```
+# Subset only the upregulated TE > 0.3 log2fold change
+```{r}
+# subset only the upregulated TE > 0.3 log2fold change
+UpregulatedTE <- subset(resOrdered, pvalue < 0.05) %>% 
+  subset(log2FoldChange >0.3)
+UpregulatedTE
+```
+
+```{r}
+# write results into an Excel file
+write.xlsx(as.data.frame(UpregulatedTE), 
+          file="UpregulatedTElists.xlsx")
+```
+
+
+# Visualization of differentially expressed TEs using 
+```{r}
+#Volcano plot visualization
+volcano<-EnhancedVolcano(res,
+                         lab = rownames(res),
+                         x = 'log2FoldChange',
+                         y = 'pvalue', title = 'Alcohol vs Control DEGs',
+                         pCutoff =0.05,
+                         FCcutoff = 0.3,
+                         pointSize =2,
+                         labSize =3,
+                         xlim = c(-5, 5),
+                         ylim = c(0,3),col=c('grey', 'green', 'blue', 'red'),
+                         colAlpha = 0.7,
+                         boxedLabels = T,
+                         drawConnectors = T
+)
+print(volcano)
+```
+
+# Extract normalized read counts accross the samples
+```{r}
+# do r-log transformation
+ # extract rlog-transformed values into a matrix for heatmap input
+rld<-rlog(DESeqDataTable, blind = F) 
+```
+#Visualization of upregulated TE
+```{r}
+#obtain a lists of upregulated TE Names
+UpregulatedTEnames<-rownames(UpregulatedTE)
+rlog.UpregulatedTE <- rld[UpregulatedTEnames,] %>% assay # subset only log2 normalized counts from UpregulatedTE
+rlog.UpregulatedTE
+```
+
+# Plot Heatmap of Upregulated TEs
+```{r}
+annoColGroup<-coldata[,c("Sample_name","Group")]
+pheatmap(rlog.UpregulatedTE, scale="row",show_rownames = T, 
+         color=colorRampPalette(c("Blue", "white", "red"))(12),
+         annotation_col = coldata[c("Group")], main = "",
+         #labels_row = labels, 
+         #fontsize_row = 3,
+         show_colnames = F, cluster_rows = T,cluster_cols = T)
+
+```
+
+# Subset only the downregulated TE < -0.3 log2fold change
+```{r}
+# subset only the upregulated TE< -0.3 log2fold change
+DownregulatedTE <- subset(resOrdered, pvalue < 0.05) %>% 
+  subset(log2FoldChange < -0.3)
+DownregulatedTE
+```
+
+#Visualization of downregulated TE
+```{r}
+#obtain a lists of upregulated TE Names
+DownregulatedTEnames<-rownames(DownregulatedTE)
+rlog.DownregulatedTE <- rld[DownregulatedTEnames,] %>% assay # subset only log2 normalized counts from UpregulatedTE
+head(rlog.DownregulatedTE)
+```
+# Plot Heatmap of Downregulated TEs
+```{r}
+annoColGroup<-coldata[,c("Sample_name","Group")]
+pheatmap(rlog.DownregulatedTE, scale="row",show_rownames = T, 
+         color=colorRampPalette(c("Blue", "white", "red"))(12),
+         annotation_col = coldata[c("Group")], main = "",
+         #labels_row = labels, 
+         #fontsize_row = 3,
+         show_colnames = F, cluster_rows = T,cluster_cols = T)
+
+```
+```{r}
+#+++++++++++++++++++++++++
+# Function to calculate the mean and the standard deviation
+  # for each group
+#+++++++++++++++++++++++++
+# data : a data frame
+# varname : the name of a column containing the variable
+  #to be summariezed
+# groupnames : vector of column names to be used as
+  # grouping variables
+data_summary <- function(data, varname, groupnames){
+  require(plyr)
+  summary_func <- function(x, col){
+    c(mean = mean(x[[col]], na.rm=TRUE),
+      sd = sd(x[[col]], na.rm=TRUE))
+  }
+  data_sum<-ddply(data, groupnames, .fun=summary_func,
+                  varname)
+  data_sum <- rename(data_sum, c("mean" = varname))
+ return(data_sum)
+}
+```
+
+# summing up the total TE read counts for each samples
+```{r}
+TotalReads<-as.matrix(colSums(countdata), rowheader("sample"))
+colnames(TotalReads)<-c("Counts")
+TotalReads<-as.data.frame(TotalReads)
+TotalReads
+
+groupnames<-c("Alcohol", "Alcohol", "Alcohol", "Control","Control","Control")
+countvector<-TotalReads$Counts
+
+TotalReads<-cbind(TotalReads, groupnames)
+TotalReads
+```
+# plot the total read counts using ggplot2
+```{r}
+TotalReads<- data_summary(TotalReads, varname="Counts", 
+                    groupnames=c("groupnames"))
+TotalReads$groupnames=as.factor(TotalReads$groupnames)
+
+ggplot(data=TotalReads, aes(x=groupnames, y=Counts)) +
+ geom_bar(stat="identity", position=position_dodge(), width = 0.3)+
+  geom_errorbar(aes(ymin=Counts-sd, ymax=Counts+sd), width=.1,
+                 position=position_dodge(.9))
+
+
+```
+
+# Further Analysis based on the TE types
+```{r}
+# Subseting satellite DNA counts
+Satellite<-grep(c("Satellite"), ignore.case = TRUE, value = TRUE, rownames(countdata)) #subset rownames containing satellite DNA creating a vector lists
+
+SatelliteDNA<-subset(countdata, rownames(countdata) %in% Satellite) #subset countdata frame based on the satellite DNA vector lists
+head(SatelliteDNA)
+```
+
+```{r}
+SatelliteCounts<-as.matrix(colSums(SatelliteDNA)) # count total reads from satellite DNA
+colnames(SatelliteCounts)<-c("Counts")
+SatelliteCounts
+
+```
+
+```{r}
+# Subseting SINE
+SINElists<-grep(c("SINE"), ignore.case = TRUE, value = TRUE, rownames(countdata)) #subset rownames containing satellite DNA creating a vector lists
+
+SINE<-subset(countdata, rownames(countdata) %in% SINElists) #subset countdata frame based on the satellite DNA vector lists
+head(SINE)
+
+```
+```{r}
+ # count total reads from SINE elements
+SINECounts<-as.matrix(colSums(SINE))
+colnames(SINECounts)<-c("Counts")
+SINECounts
+```
+
+```{r}
+# Subseting LINE
+LINElists<-grep(c("LINE"), ignore.case = TRUE, value = TRUE, rownames(countdata)) #subset rownames containing satellite DNA creating a vector lists
+
+LINE<-subset(countdata, rownames(countdata) %in% LINElists) #subset countdata frame based on the satellite DNA vector lists
+head(LINE)
+```
+
+
+```{r}
+# count total reads from LINE elements
+LINECounts<-as.matrix(colSums(LINE))
+colnames(LINECounts)<-c("Counts")
+LINECounts
+```
+
+```{r}
+# Subseting LTR retrotransposons
+LTRlists<-grep(c("LTR"), ignore.case = TRUE, value = TRUE, rownames(countdata)) #subset rownames containing satellite DNA creating a vector lists
+
+LTR<-subset(countdata, rownames(countdata) %in% LTRlists) #subset countdata frame based on the satellite DNA vector lists
+head(LTR)
+```
+
+
+```{r}
+LTRCounts<-as.matrix(colSums(LTR))
+colnames(LTRCounts)<-c("Counts")
+LTRCounts
+
+```
+
+```{r}
+DNAlists<-grep(c("DNA"), ignore.case = TRUE, value = TRUE, rownames(countdata)) #subset rownames containing satellite DNA creating a vector lists
+
+DNA<-subset(countdata, rownames(countdata) %in% DNAlists) #subset countdata frame based on the satellite DNA vector lists
+head(DNA)
+```
+
+
+```{r}
+DNACounts<-as.matrix(colSums(DNA))
+colnames(DNACounts)<-c("Counts")
+DNACounts
+```
+
+```{r}
+# create vector of TE family name
+TEOrder<-rep(c("Satellite", "DNA_transposons","LTR","SINE/ALU","LINE"),each=6)
+
+#combine the results from total TE counts of each family
+
+```
+
+```{r}
+
+
+# combine all total counts of each transposons into a new data frame
+library(tidyverse)
+
+TEOrderCounts<- cbind(SatelliteCounts, DNACounts, LTRCounts, SINECounts, LINECounts)
+as.data.frame(TEOrderCounts)
+
+Group<-rep(c("Alcohol", "Alcohol","Alcohol","Control","Control", "Control"), times=5)
+
+SummarizedTEOrderCounts<-rbind(SatelliteCounts, DNACounts, LTRCounts, SINECounts, LINECounts) %>%
+  cbind(TEOrder, Group) %>%
+  as.data.frame()
+SummarizedTEOrderCounts$Counts
+newsummarizedTE<-cbind(SummarizedTEOrderCounts$Group, SummarizedTEOrderCounts$TEOrder, SummarizedTEOrderCounts$Counts)
+newsummarizedTE
+colnames(newsummarizedTE)<-c("Group","TEOrder","Counts")
+newsummarizedTE<-as.data.frame(newsummarizedTE)
+newsummarizedTE
+write.xlsx(as.data.frame(newsummarizedTE), 
+          file="SummarizedTEcounts.xlsx")
+```
+
+```{r}
+# Stacked barplot with multiple groups
+ggplot(newsummarizedTE, aes(fill=Group, y=Counts, x=TEOrder))+ 
+    geom_bar(position="stack", stat="identity")
+
+```
+
+```{r}
+# create a dataset
+specie <- c(rep("sorgho" , 3) , rep("poacee" , 3) , rep("banana" , 3) , rep("triticum" , 3) )
+condition <- rep(c("normal" , "stress" , "Nitrogen") , 4)
+value <- abs(rnorm(12 , 0 , 15))
+data <- data.frame(specie,condition,value)
+
+# Stacked + percent
+ggplot(data, aes(fill=condition, y=value, x=specie)) + 
+    geom_bar(position="fill", stat="identity")
+```
+
+# plot the total read counts of each family
+```{r}
+TR<- data_summary(newsummarizedTE, varname="Counts", 
+                    groupnames=c("Group", "TE_Family"))
+TR$Group=as.factor(TR$Group)
+
+ggplot(data=newsummarizedTE, aes(x=TE_Family, y=Counts, fill=Group)) +
+ geom_bar(stat="identity",  position=position_dodge(), width = 0.3)+
+  scale_y_discrete()
+
+  geom_errorbar(aes(ymin=Counts-sd, ymax=Counts+sd), width=.1,
+                 position=position_dodge(.9))
+
+
+
+```
+```{r}
+datay<-read.delim("SummarizedTEcounts.txt")
+ggplot(data=datay, aes(x=TEOrder, y=Counts, fill=Group)) +
+ geom_bar(stat="identity",  position=position_dodge(), width = 0.3)
+```
+```{r}
+datay<-read.delim("SummarizedTEcounts.txt")
+ggplot(data=datay, aes(x=Group, y=Counts, fill=TEOrder)) +
+ geom_bar(stat="identity",  position="fill", width = 0.3)
+```
+#Create TE count data for each class
+```{r}
+# Subseting satellite DNA counts
+Satellite<-grep(c("Satellite"), ignore.case = TRUE, value = TRUE, rownames(countdata)) #subset rownames containing satellite DNA creating a vector lists
+
+SatelliteDNA<-subset(countdata, rownames(countdata) %in% Satellite) #subset countdata frame based on the satellite DNA vector lists
+head(SatelliteDNA)
+```
+
+Add a new chunk by clicking the *Insert Chunk* button on the toolbar or by pressing *Cmd+Option+I*.
+
+When you save the notebook, an HTML file containing the code and output will be saved alongside it (click the *Preview* button or press *Cmd+Shift+K* to preview the HTML file). 
+
+The preview shows you a rendered HTML copy of the contents of the editor. Consequently, unlike *Knit*, *Preview* does not run any R code chunks. Instead, the output of the chunk when it was last run in the editor is displayed.

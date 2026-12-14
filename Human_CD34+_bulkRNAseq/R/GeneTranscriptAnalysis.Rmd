@@ -1,0 +1,277 @@
+---
+title: "R Notebook"
+output: html_notebook
+---
+
+This is an [R Markdown](http://rmarkdown.rstudio.com) Notebook. When you execute code within the notebook, the results appear beneath the code. 
+
+Try executing this chunk by clicking the *Run* button within the chunk or by placing your cursor inside it and pressing *Cmd+Shift+Enter*. 
+
+#install dependencies
+```{r}
+install.packages("BiocManager")
+BiocManager::install("apeglm")
+BiocManager::install("DESeq2")
+BiocManager::install("edgeR")
+BiocManager::install("EdgeR")
+BiocManager::install("HDO.db")
+BiocManager::install("enrichplot")
+BiocManager::install("GOSemSim")
+BiocManager::install("ReactomePA")
+BiocManager::install("GenomicFeatures")
+BiocManager::install("GenomicAlignments")
+BiocManager::install("EnhancedVolcano")
+BiocManager::install("xlsx")
+BiocManager::install("pathview")
+BiocManager::install("clusterProfiler")
+BiocManager::install("ensemblDb")
+source("https://bioconductor.org/biocLite.R")
+BiocManager::install("Bioclite")
+BiocManager::install("annotables")
+BiocManager::install("AnnotationHub")
+BiocManager::install("GeneStructureTools")
+biocLite("stephenturner/annotables")
+BiocManager::install("biomaRt")
+install.packages("svglite")
+install.packages('devtools')
+devtools::install_github('twbattaglia/btools')
+```
+
+#load dependencies
+```{r}
+for(pkg in c("EdgeR","ggplot2", "dplyr","tidygraph","enrichplot","GOSemSim","ReactomePA",
+             "GenomicFeatures","GenomicAlignments","ggpubr","gplots","DESeq2",
+             "apeglm","EnhancedVolcano","pheatmap","RColorBrewer","dplyr","maditr",
+             "xlsx","GeneStructureTools","org.Mm.eg.db","DOSE","annotables","pathview","clusterProfiler",
+             "AnnotationHub","ensembldb","annotables","svglite", "edgeR")){
+  library(pkg, character.only = TRUE)
+}
+library(edgeR)
+library(tidygraph)
+library(enrichplot)
+library(GOSemSim)
+library("ReactomePA")
+library("GenomicFeatures")
+library(GenomicAlignments)
+library(ggplot2)
+library(ggpubr)
+library(DESeq2)
+library(apeglm)
+library(EnhancedVolcano)
+library(pheatmap)
+library(RColorBrewer)
+library(dplyr)
+library(maditr)
+library(xlsx)
+###
+library(GeneStructureTools)
+library(org.Hs.eg.db)
+library(DOSE)
+library(annotables)
+library("biomaRt")
+library(pathview)
+library(clusterProfiler)
+library(AnnotationHub)
+library(ensembldb)
+library("biomaRt")
+library(annotables)
+```
+
+```{r}
+#read sample information
+coldata<-as.data.frame(read.table("Sample_metadata_v8.txt", row.names = 1))
+coldata
+colnames(coldata)<-coldata[1,] #convert the first row as header
+coldata
+coldata<-coldata[-1,] #delete the first row that is used as header
+coldata
+```
+
+```{r}
+#read the Gene count matrix data generated from TEtranscripts but subsetted only for the genes
+countdata<- as.data.frame(read.table("2023-12-21_countmatrix_sorted_exonWithoutBiotype.txt", header = TRUE, row.names=1))
+head(countdata,3)
+
+head(countdata)
+```
+
+```{r}
+#remove unecessary part of the column names to shorthen the name of library to sample name
+#colnames(countdata)<-substr(colnames(countdata), 1,10)
+head(countdata)
+```
+
+
+# Filter low expressed genes using cpm function from EdgeR package
+```{r}
+library(edgeR)
+```
+
+```{r}
+# Obtain CPMs
+myCPM <- cpm(countdata)
+head(myCPM)
+```
+
+```{r}
+# Which values in myCPM are greater than 0.5
+thresh<- myCPM >0.2
+
+
+# this produce a logical matrix with TRUE or FALSE
+head(thresh)
+```
+
+```{r}
+# Keep the genes that have at least 2 TRUEs in each row of thresh
+keep<-rowSums(thresh) >=1
+summary(keep)
+```
+```{r}
+# Subset the rows of countdata to keep the more highly expressed genes
+newcountdata<-countdata[keep,]
+dim(countdata)
+```
+```{r}
+dim(newcountdata)
+```
+```{r}
+#look at the first sample
+plot(myCPM[,1], countdata[,1], xlab="CPM", ylab="Raw count", main=colnames(myCPM)[1])
+abline(v=3)
+```
+```{r}
+# limit the x and y axis so that we can actually look to see what is happening in the smaller counts
+plot(myCPM[,1], countdata[,1], xlab="CPM", ylab="Raw count", main=colnames(myCPM)[1], ylim=c(0,20), xlim=c(0,2))
+abline(v=0.5)
+```
+
+```{r}
+#INSPECT if the column name of countdata has the same naming as in rowname of metadata
+all(rownames(coldata) %in% colnames(newcountdata)) 
+```
+
+# Run DESeq2 analysis
+```{r}
+#construct Full DESEqdata object from the matrix of counts and the metadata table,
+DESeqDataTable <- DESeqDataSetFromMatrix(countData=round(newcountdata), 
+                                       colData=coldata, 
+                                       design=~Group)
+DESeqDataTable
+```
+
+```{r}
+DESeqDataTable$Group <- relevel(DESeqDataTable$Group, ref = "Control")
+```
+
+
+```{r}
+#Running DESEq2 from DESEq object 
+dds<-DESeq(DESeqDataTable, test = "LRT", reduced = ~1)
+
+```
+
+# DESeq2 statistical analysis results
+```{r}
+#############Generate results for Alcohol vs Control comparison############
+res <- results(dds, name="Group_Alcohol_vs_Control")
+# check the comparison of groups
+resultsNames(dds)
+```
+# Generate DESeq2 results table for gene ordered by padj
+```{r}
+# order the results from DESeq2 based on. padj
+resOrdered <- res[order(res$padj),]
+#write.xlsx(resOrdered, "Genes_Alcohol_vs_Control_2023-12-17.xlsx")  
+```
+
+
+```{r}
+# get the lists of differentially expressed genes based on padj 0.05
+resOrdered  <- na.omit(resOrdered)
+sigGenes<-rownames(resOrdered[resOrdered$padj <= 0.1,],)
+length(sigGenes)
+as.data.frame(sigGenes)
+```
+
+# Visualization of differentially expressed genes using volcano plot
+```{r}
+#Volcano plot visualization
+volcano<-EnhancedVolcano(res,
+                         lab = rownames(res),
+                         x = 'log2FoldChange',
+                         y = 'pvalue', title = 'Alcohol vs Control DEGs',
+                         pCutoff =0.05,
+                         FCcutoff = 0.3,
+                         pointSize =2,
+                         labSize =3,
+                         xlim = c(-5, 5),
+                         ylim = c(0,10),col=c('grey', 'green', 'blue', 'red'),
+                         colAlpha = 0.7,
+                         boxedLabels = T,
+                         drawConnectors = T
+)
+print(volcano)
+```
+
+# Extract DESeq2 normalized count data for significantly differentially expressed genes 
+```{r}
+# do r-log transformation
+ # extract rlog-transformed values into a matrix for heatmap input
+rld<-rlog(DESeqDataTable, blind = F) 
+
+```
+#Visualization of significantly differentiated genes using heatmaps
+```{r}
+#obtain a lists of upregulated genes
+library(dplyr)
+rlog.SigGenes <- rld[sigGenes,] %>% assay # subset only log2 normalized counts from UpregulatedTE
+rlog.SigGenes
+```
+
+# Plot Heatmap of DEGs
+```{r}
+annoColGroup<-coldata[,c("Sample_name","Group")]
+pheatmap(rlog.SigGenes, scale="row",show_rownames = T, 
+         color=colorRampPalette(c("Blue", "white", "red"))(12),
+         annotation_col = coldata[c("Group")], main = "",
+         #labels_row = labels, 
+         #fontsize_row = 3,
+         show_colnames = F, cluster_rows = T,cluster_cols = T)
+
+```
+
+```{r}
+ddsest <- estimateSizeFactors(dds)
+              NormCounts<-counts(ddsest, normalized=T)
+                NormCounts <- as.data.frame(NormCounts) #convert into a data frame
+            NormCounts<-as.data.frame(NormCounts)
+              NormCounts$gene<-rownames(NormCounts)
+                head(NormCounts)
+            length(NormCounts[,1])
+              idxNorm<-grch38$symbol %in% rownames(NormCounts)
+                idxNorm
+                  idsNorm <- grch38[idxNorm, ]
+                    idsNorm
+                      non_duplicatesNorm <- which(duplicated(idsNorm$symbol) == FALSE)
+                        idsNorm <- idsNorm[non_duplicatesNorm, ] 
+                          Normtab_ids <- inner_join(NormCounts, idsNorm, by=c("gene"="symbol"))   
+                            Normtab_ids # results file with ensembel id of genes
+            head(Normtab_ids) #check if it works
+```
+
+```{r}
+ #reorder the normalized count table data
+            colnames(Normtab_ids)#obtain the name of the columns and the number of that respected column names
+            GSEAinputdata <-Normtab_ids[, c(8,1,2,3,4,5,6)] #generate GSEA input data
+            head(GSEAinputdata)
+            #GSEAinputdata
+      #      write.xlsx(GSEAinputdata, "GSEA_broad_institute/GSEAinputAlcoholvsControl.xlsx", row.names = T)
+     #       write.table(GSEAinputdata, "GSEA_broad_institute/GSEAinputAlcoholvsControl.txt", sep = "\t", quote = F, row.names = F)
+```
+
+Add a new chunk by clicking the *Insert Chunk* button on the toolbar or by pressing *Cmd+Option+I*.
+
+When you save the notebook, an HTML file containing the code and output will be saved alongside it (click the *Preview* button or press *Cmd+Shift+K* to preview the HTML file). 
+
+The preview shows you a rendered HTML copy of the contents of the editor. Consequently, unlike *Knit*, *Preview* does not run any R code chunks. Instead, the output of the chunk when it was last run in the editor is displayed.
