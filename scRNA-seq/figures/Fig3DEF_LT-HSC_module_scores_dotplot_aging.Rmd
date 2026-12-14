@@ -1,0 +1,147 @@
+---
+title: "Fig 3D-F - module scores, aging/inflammation/IFN dot plot and HSC aging signature in LT-HSC"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+source("../R/config.R"); source("../R/helpers.R"); source("../R/helpers_brackets.R")
+out <- fig_dir("Fig3DEF")      # results/Fig3DEF/
+```
+
+## Purpose
+
+Panels produced (legend text condensed):
+
+* **Fig 3D** - module scores of gene sets for inflammation, interferon-stimulated genes (ISGs), nucleic acid sensors and
+  ribosomal proteins (RPs) in LT-HSCs of YC, YA, OC and OA mice. Wilcoxon rank-sum test
+  (*p < 0.05; **p < 0.01; ***p < 0.001; ****p < 0.0001). One 6 x 7 in violin plot per score.
+* **Fig 3E** - dot plot (normalized expression and percentage of expressing cells) of 38 HSC aging, inflammation and
+  interferon pathway genes in LT-HSCs of the four groups.
+* **Fig 3F** - HSC aging signature score (Svendsen et al. gene set) in LT-HSCs.
+
+Input: `obj_path("scored")` (`CombinedCluster_scored.rds`; score columns `Inflammation_module_score1`, `ISG_score1`,
+`Nucleic_acid_sensor_module_scores1`, `Ribosomal_proteins_module_score1`, `Aging_HSC_Svendsen1`). A panel whose score column
+is absent from the object is skipped with a message.
+Outputs in `results/Fig3DEF/`: `Fig3D_inflammation.pdf`, `Fig3D_ISGs.pdf`, `Fig3D_nucleic_acid_sensors.pdf`,
+`Fig3D_RPs.pdf`, `Fig3E_dotplot_LT-HSC.pdf`, `Fig3F_HSC_aging_signature.pdf`, `AgingScore_LT-HSC.xlsx`.
+
+```{r libraries}
+library(Seurat); library(ggplot2); library(dplyr); library(ggpubr); library(writexl)
+```
+
+```{r load}
+obj <- readRDS(obj_path("scored"))
+obj <- annotate_celltypes(obj); Idents(obj) <- "CellType"; DefaultAssay(obj) <- "SCT"
+LTHSC <- get_populations(obj)$LTHSC          # CellType == "LT-HSC"
+table(LTHSC$group)
+```
+
+```{r plot_helpers}
+# Group colours YC, YA, OC, OA as drawn in the published violins (yellow, green, light blue, purple)
+group_colors <- c("Young control" = "#e3d132", "Young alcohol" = "#5fc26f",
+                  "Old control" = "#A6CEE3", "Old alcohol" = "#bf99ff")
+
+has_score <- function(obj, col) col %in% colnames(obj@meta.data)
+
+# Pairwise Wilcoxon rank-sum comparisons drawn as brackets
+cmp4 <- list(c("Young control", "Young alcohol"), c("Young control", "Old control"),
+             c("Young control", "Old alcohol"),   c("Old control", "Old alcohol"))
+cmp_vs_yc <- cmp4[1:3]
+
+# Violin + boxplot of one score / gene across the four groups, significance stars (raw Wilcoxon p-values).
+# NOTE: y limits are applied with coord_cartesian() (inside wilcox_brackets) so that the tests always use all cells.
+vln_panel <- function(seu, feature, ylim, title = feature, ylab = "Module scores",
+                      comparisons = cmp4, hide_ns = FALSE) {
+  VlnPlot(seu, features = feature, assay = "SCT", group.by = "group", pt.size = 0) +
+    stat_summary(fun = median, geom = "point", size = 0.5, color = "yellow",
+                 position = position_dodge(width = 0.9)) +
+    geom_boxplot(width = 0.1, color = "black", alpha = 0.5, position = position_dodge(width = 0.9)) +
+    ggplot2::scale_fill_manual(values = group_colors) +
+    scale_x_discrete(labels = group_short) +
+    wilcox_brackets(data.frame(group = seu$group, value = FetchData(seu, vars = feature)[[1]]),
+                    comparisons, hide_ns = hide_ns, ylim = ylim, levels_x = group_levels) +
+    labs(title = title, x = NULL, y = ylab) +
+    theme(legend.position = "none", plot.title = element_text(hjust = 0.5, face = "plain"))
+}
+```
+
+## Fig 3D - module scores in LT-HSC
+
+```{r fig3d_violins}
+# feature, y-axis limits (original violin chunks), panel title (published), output file
+fig3d <- list(
+  list(feature = "Inflammation_module_score1",         ylim = c(0, 0.35), title = "Inflammation",       file = "Fig3D_inflammation.pdf"),
+  list(feature = "ISG_score1",                         ylim = c(0, 0.6),  title = "ISGs",               file = "Fig3D_ISGs.pdf"),
+  list(feature = "Nucleic_acid_sensor_module_scores1", ylim = c(0, 0.8),  title = "Nucleic acid sensors", file = "Fig3D_nucleic_acid_sensors.pdf"),
+  list(feature = "Ribosomal_proteins_module_score1",   ylim = c(0, 4),    title = "RPs",                file = "Fig3D_RPs.pdf")
+)
+for (f in fig3d) {
+  if (has_score(LTHSC, f$feature)) {
+    p <- vln_panel(LTHSC, f$feature, f$ylim, title = f$title)
+    print(p)
+    save_pdf(p, f$file, out, width = 6, height = 7)
+  } else {
+    message(f$feature, " is not a column of the object: ", f$file, " skipped")
+  }
+}
+```
+
+## Fig 3E - dot plot of aging / inflammation / IFN genes in LT-HSC
+
+```{r fig3e_dotplot}
+# 13 HSC-aging genes (top block of the panel) and 25 inflammation / interferon pathway genes (bottom block), top to bottom
+aging_genes <- c("Slamf1", "Egr1", "Aldh1a1", "Lgals1", "Cavin2", "Selp", "Cd38", "Itgb3", "Clec1a", "Clca3a1", "Ntf3", "Clu", "Osmr")
+infl_genes  <- c("Spi1", "Fos", "Junb", "Socs3", "Pf4", "Eif2ak2", "Eif2ak3", "Samhd1", "Ifih1", "Ifit1", "Ifitm1", "Rigi", "Dhx58",
+                 "Irf3", "Irf7", "Cgas", "Sting1", "Nfkb1", "Ddx60", "Trim28", "Isg15", "Irf8", "Adar", "S100a9", "Cd74")
+fig3e_genes <- c(aging_genes, infl_genes)
+stopifnot(length(fig3e_genes) == 38)
+missing_genes <- setdiff(fig3e_genes, rownames(LTHSC))
+if (length(missing_genes) > 0) message("Genes not found in the SCT assay: ", paste(missing_genes, collapse = ", "))
+fig3e_genes <- intersect(fig3e_genes, rownames(LTHSC))
+
+# DotPlot() computes average expression (scaled across the four groups) and % expressing cells;
+# the returned data are redrawn with the genes on the y axis, groups on top, RdYlBu colours (red = high)
+dp <- DotPlot(LTHSC, assay = "SCT", features = fig3e_genes, group.by = "group")$data
+dp$gene  <- factor(as.character(dp$features.plot), levels = rev(fig3e_genes))
+dp$group <- factor(as.character(dp$id), levels = group_levels)
+dp$block <- factor(ifelse(dp$gene %in% aging_genes, "Aging HSC", "Inflammation/IFN pathway"),
+                   levels = c("Aging HSC", "Inflammation/IFN pathway"))
+DotPlotLTHSC <- ggplot(dp, aes(x = group, y = gene, color = avg.exp.scaled, size = pct.exp)) +
+  geom_point() +
+  facet_grid(block ~ ., scales = "free_y", space = "free_y", switch = "y") +
+  scale_color_distiller(palette = "RdYlBu") +
+  scale_radius(range = c(0, 6), limits = c(0, NA)) +
+  scale_x_discrete(position = "top", labels = group_short) +
+  scale_y_discrete(position = "right") +
+  labs(x = NULL, y = NULL, color = "Avg. Expression", size = "% Cells") +
+  theme_bw() +
+  theme(axis.text.y = element_text(face = "italic", size = 11),
+        panel.grid.minor = element_blank(),
+        strip.background = element_blank(), strip.placement = "outside",
+        strip.text.y.left = element_text(angle = 90, size = 12))
+print(DotPlotLTHSC)
+save_pdf(DotPlotLTHSC, "Fig3E_dotplot_LT-HSC.pdf", out, width = 5, height = 9)
+```
+
+## Fig 3F - HSC aging signature score in LT-HSC
+
+```{r fig3f_aging_violin}
+if (has_score(LTHSC, "Aging_HSC_Svendsen1")) {
+  # NOTE: three brackets (each group vs YC) as in the published panel; y axis 0-0.65 leaves room for the brackets
+  agingViolin <- vln_panel(LTHSC, "Aging_HSC_Svendsen1", ylim = c(0, 0.65),
+                           title = "HSC aging signature", comparisons = cmp_vs_yc)
+  print(agingViolin)
+  save_pdf(agingViolin, "Fig3F_HSC_aging_signature.pdf", out, width = 6, height = 7)
+
+  # aging score per LT-HSC and group
+  agingscoreextracted <- data.frame(group = LTHSC$group, agingscore = LTHSC$Aging_HSC_Svendsen1)
+  save_xlsx(agingscoreextracted, "AgingScore_LT-HSC.xlsx", out)
+} else {
+  message("Aging_HSC_Svendsen1 is not a column of the object: Fig 3F skipped")
+}
+```
+
+```{r session_info}
+sessionInfo()
+```

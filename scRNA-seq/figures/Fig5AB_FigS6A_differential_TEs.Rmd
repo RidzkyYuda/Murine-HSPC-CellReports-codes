@@ -1,0 +1,205 @@
+---
+title: "Fig 5A-B and Fig S6A - differentially expressed transposable elements (TEs) in LT-HSC"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+source("../R/config.R"); source("../R/helpers.R")
+out <- fig_dir("Fig5AB_FigS6A")      # results/Fig5AB_FigS6A/
+```
+
+# Purpose
+
+Panels produced (legend text condensed):
+
+* **Fig 5A** - "Stacked bar plots of differentially expressed TEs in YA vs YC and OA vs OC LT-HSCs from scRNA-seq": number of DE TEs
+  per TE class (DNA, LINE, LTR, SINE), upregulated (red) and downregulated (blue) (`Fig5A_DET_distribution.pdf`).
+* **Fig 5B** - "Top 5 upregulated TEs ranked by log2FC with corresponding padj values" for YA vs YC and OA vs OC
+  (`Fig5B_top5_upregulated_TEs.pdf`).
+* **Fig S6A** - "Volcano plots of DE TEs in LT-HSCs, YA vs YC (left) and OA vs OC (right)"
+  (`FigS6A_TE_volcano_{species,families,classes}_{YAvsYC,OAvsOC}.pdf`, 7 x 5 in; the species version carries the published labels).
+
+Input : `results/05_DEG_by_celltype/{YAvsYC,OAvsOC}_LT-HSC_DEG-Wilcox.xlsx` (pipeline/05; columns `genes, p_val, avg_log2FC, pct.1, pct.2, p_val_adj`).
+TE features are the rows whose name contains `gene-id` (scTE feature names, e.g. `gene-id "IAPEz-int"; transcript-id "LTR/ERVK"`).
+Output: PDFs above and `sigTEs_LTHSC_YAvsYC_OAvsOC.xlsx` in `results/Fig5AB_FigS6A/`.
+
+```{r libraries}
+# Required packages: EnhancedVolcano, stringi, readxl, writexl (dplyr, tidyr, ggplot2 come with helpers.R)
+library(EnhancedVolcano)
+library(stringi)
+library(readxl)
+```
+
+```{r load_deg}
+deg_dir <- file.path(results_dir, "05_DEG_by_celltype")
+read_deg <- function(cmp, pop = "LT-HSC") {
+  f <- file.path(deg_dir, paste0(cmp, "_", pop, "_DEG-Wilcox.xlsx"))
+  stopifnot(file.exists(f))
+  d <- as.data.frame(read_xlsx(f))
+  rownames(d) <- d$genes
+  d
+}
+OAvsOCWilcox <- read_deg("OAvsOC")
+YAvsYCWilcox <- read_deg("YAvsYC")
+```
+
+# Thresholds
+
+```{r thresholds}
+# te_lfc_cutoff / te_padj_cutoff: thresholds of the TE analysis (volcano FCcutoff and the Fig 5A tables):
+#   padj <= te_padj_cutoff and abs(avg_log2FC) >= te_lfc_cutoff.
+te_lfc_cutoff  <- 0.3
+te_padj_cutoff <- 0.05
+```
+
+# TE identity (species / class / family)
+
+```{r te_functions}
+# Parse the TE identity from the feature name
+#   species : text between 'gene-id' and ';'
+#   Classes : text between 'transcript-id' and '/'  (NA -> "DNA": DNA TEs carry no '/' and thus no class in the name)
+#   Families: text after '/'
+te_annotate <- function(deg) {
+  TE <- deg[grep("gene-id", rownames(deg)), ]
+  species <- stringi::stri_extract(TE$genes, regex = ".*(?=;)") %>%
+    stringi::stri_extract(regex = "(?<=gene-id).*") %>% as.vector()
+  Classes <- stringi::stri_extract(TE$genes, regex = "(?<=transcript-id).*") %>%
+    stringi::stri_extract(regex = ".*(?=/)") %>% tidyr::replace_na("DNA")
+  Families <- stringi::stri_extract(TE$genes, regex = "(?<=transcript-id).*") %>%
+    stringi::stri_extract(regex = "(?<=/).*")
+  cbind(TE, species, Families, Classes)
+}
+
+# TE volcano; labels = species, families or classes. FCcutoff comes from te_lfc_cutoff.
+te_volcano <- function(DET, comp, labels, xlim = c(-2, 2), FCcutoff = te_lfc_cutoff) {
+  EnhancedVolcano(DET,
+    lab = labels,
+    x = 'avg_log2FC',
+    y = 'p_val_adj',
+    xlim = xlim,
+    ylim = c(0, 80),
+    title = comp,
+    subtitle = NULL,
+    caption = NULL,
+    xlab = bquote(~Log[2]~ 'fold change'),
+    ylab = bquote(~-Log[10]~ italic(Padj)),
+    pCutoff = te_padj_cutoff,
+    FCcutoff = FCcutoff,
+    cutoffLineType = 'twodash',
+    cutoffLineWidth = 0.8,
+    pointSize = 1.0,
+    labSize = 2,
+    colAlpha = 1,
+    legendLabels = c('Not sig.', 'Log2FC', 'p-value', 'p-value & Log2FC'),
+    legendPosition = 'right',
+    legendLabSize = 12,
+    legendIconSize = 5.0,
+    drawConnectors = TRUE,
+    max.overlaps = 100,
+    gridlines.minor = FALSE)
+}
+```
+
+# Fig S6A - TE volcano plots, LT-HSC
+
+```{r figS6a_volcano}
+DET_LTHSC_OAvsOC <- te_annotate(OAvsOCWilcox)
+DET_LTHSC_YAvsYC <- te_annotate(YAvsYCWilcox)
+
+# NOTE: xlim (-2, 2) as in the original TE volcano plots.
+for (cmp in list(list(tag = "YAvsYC", txt = "YA vs YC", DET = DET_LTHSC_YAvsYC),
+                 list(tag = "OAvsOC", txt = "OA vs OC", DET = DET_LTHSC_OAvsOC))) {
+  v <- list(species  = te_volcano(cmp$DET, cmp$txt, cmp$DET$species),
+            families = te_volcano(cmp$DET, cmp$txt, cmp$DET$Families),
+            classes  = te_volcano(cmp$DET, cmp$txt, cmp$DET$Classes))
+  for (w in names(v)) {
+    print(v[[w]])
+    save_pdf(v[[w]], paste0("FigS6A_TE_volcano_", w, "_", cmp$tag, ".pdf"), out, width = 7, height = 5)
+  }
+}
+```
+
+# Fig 5A - number of DE TEs per class
+
+```{r fig5a_sigTEs}
+# Differentially expressed TEs: padj <= te_padj_cutoff and |avg_log2FC| >= te_lfc_cutoff (see the thresholds chunk)
+make_sigTEs <- function(DET, comparison) {
+  sig <- DET %>% dplyr::filter(p_val_adj <= te_padj_cutoff, abs(avg_log2FC) >= te_lfc_cutoff)
+  sig$comparison <- comparison
+  sig$expression <- ifelse(sig$avg_log2FC <= -te_lfc_cutoff, "downregulated",
+                           ifelse(sig$avg_log2FC >= te_lfc_cutoff, "upregulated", NA))
+  sig <- sig %>% mutate(across(c(species, Families, Classes, expression), ~ trimws(gsub('"', '', .))))
+  sig[, c("species", "Families", "Classes", "expression", "p_val", "avg_log2FC", "pct.1", "pct.2", "p_val_adj", "comparison")]
+}
+sigTEs <- rbind(make_sigTEs(DET_LTHSC_YAvsYC, "YAvsYC"), make_sigTEs(DET_LTHSC_OAvsOC, "OAvsOC"))
+save_xlsx(sigTEs, "sigTEs_LTHSC_YAvsYC_OAvsOC.xlsx", out)
+table(sigTEs$comparison, sigTEs$expression)
+```
+
+```{r fig5a_barplot}
+sigTEs$comparison <- factor(sigTEs$comparison, levels = c("YAvsYC", "OAvsOC"), labels = c("YA vs YC", "OA vs OC"))
+te_classes <- c("DNA", "LINE", "LTR", "SINE")
+sigTEs$Classes <- factor(sigTEs$Classes, levels = c(te_classes, setdiff(unique(sigTEs$Classes), te_classes)))
+sigTEs$expression <- factor(sigTEs$expression, levels = c("downregulated", "upregulated"))   # blue on top of red
+
+plot_data <- sigTEs %>% group_by(Classes, expression, comparison) %>% summarise(count = n(), .groups = "drop")
+
+# colours of the published panel: up red, down blue
+te_colors <- c("upregulated" = "#d62728", "downregulated" = "#1f77b4")
+
+te_distribution <- ggplot(plot_data, aes(x = Classes, y = count, fill = expression)) +
+  geom_col(position = "stack", width = 0.9) +
+  facet_wrap(~ comparison, strip.position = "top") +
+  scale_x_discrete(drop = FALSE) +
+  scale_fill_manual(values = te_colors, breaks = c("downregulated", "upregulated")) +
+  theme_classic() +
+  labs(x = NULL, y = "Number of DE TE", fill = NULL) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1), strip.background = element_blank(),
+        strip.text = element_text(size = 12))
+te_distribution
+save_pdf(te_distribution, "Fig5A_DET_distribution.pdf", out, width = 5, height = 5)
+```
+
+# Fig 5B - top 5 upregulated TEs
+
+```{r fig5b_top5_up}
+# NOTE: ranking = the 5 upregulated TEs with the highest avg_log2FC among those with p_val_adj < 1e-4 in each comparison
+#   (on the published Table S4 this selection gives exactly the TEs shown in the panel: YA vs YC MLT1O, MLTR31C-MM, BLACKJACK,
+#   IAPEz-int, MLT-int; OA vs OC MMTV-int, LTR75-1, UCON35, IAPLTR2a, MLT2B2).
+top5_padj_cutoff <- 1e-4
+top5_up <- sigTEs %>%
+  dplyr::filter(expression == "upregulated", p_val_adj < top5_padj_cutoff) %>%
+  group_by(comparison) %>% arrange(desc(avg_log2FC), .by_group = TRUE) %>% slice_head(n = 5) %>% ungroup()
+top5_up$label <- ifelse(is.na(top5_up$Families), paste0(top5_up$species, ";", top5_up$Classes),
+                        paste0(top5_up$species, "; ", top5_up$Classes, "/", top5_up$Families))
+top5_up$padj_label <- paste0("padj = ", formatC(top5_up$p_val_adj, format = "e", digits = 1))
+top5_up <- top5_up %>% group_by(comparison) %>% mutate(label = factor(label, levels = rev(label))) %>% ungroup()
+as.data.frame(top5_up[, c("comparison", "label", "avg_log2FC", "p_val_adj")])
+
+fig5b <- ggplot(top5_up, aes(x = avg_log2FC, y = label, fill = comparison)) +
+  geom_col(colour = "black", width = 0.7) +
+  geom_text(aes(label = padj_label), hjust = -0.05, size = 3, fontface = "italic") +
+  facet_wrap(~ comparison, ncol = 1, scales = "free_y") +
+  scale_fill_manual(values = c("YA vs YC" = "grey60", "OA vs OC" = "grey90"), guide = "none") +
+  scale_x_continuous(breaks = seq(0, 2, 0.5)) +
+  coord_cartesian(xlim = c(0, 2.5)) +
+  labs(x = "Log2 Fold Change", y = NULL) +
+  theme_classic() +
+  theme(strip.background = element_blank(), strip.text = element_text(size = 12))
+fig5b
+save_pdf(fig5b, "Fig5B_top5_upregulated_TEs.pdf", out, width = 6, height = 5)
+```
+
+# Number of DE TEs under the alternative cutoffs
+
+```{r cutoff_counts}
+# DE TE counts at padj <= 0.05 for three log2FC cutoffs (0.3 = value used above, 0.58 = stricter cutoff, 0 = all padj-significant TEs)
+sapply(c("0" = 0, "0.3" = 0.3, "0.58" = 0.58), function(cut)
+  c(YAvsYC = sum(DET_LTHSC_YAvsYC$p_val_adj <= te_padj_cutoff & abs(DET_LTHSC_YAvsYC$avg_log2FC) >= cut),
+    OAvsOC = sum(DET_LTHSC_OAvsOC$p_val_adj <= te_padj_cutoff & abs(DET_LTHSC_OAvsOC$avg_log2FC) >= cut)))
+```
+
+```{r session}
+sessionInfo()
+```

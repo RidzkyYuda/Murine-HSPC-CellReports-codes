@@ -1,0 +1,168 @@
+---
+title: "Fig 5D and Fig S7 - corepressor / coactivator / KZFP module scores and dot plots in LT-HSC"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+source("../R/config.R"); source("../R/helpers.R"); source("../R/helpers_brackets.R")
+out <- fig_dir("Fig5D_FigS7")      # results/Fig5D_FigS7/
+```
+
+# Purpose
+
+Panels (manuscript legends, condensed):
+
+* **Fig 5D** - violin plots comparing LT-HSC module scores for total corepressors (KZFPs + catalytic machinery; left), coactivators
+  (middle) and the net difference corepressors minus coactivators (right) in YC, YA, OC, OA (Wilcoxon rank-sum test).
+* **Fig S7A** - KZFP module score (339 expressed mouse KZFPs, Imbeault et al. 2017) in LT-HSC (Wilcoxon rank-sum test).
+* **Fig S7B** - dot plot (relative expression Z-score, % expressing cells) of 30 representative KZFP genes in LT-HSC.
+* **Fig S7C** - dot plot of the corepressor catalytic machinery by complex (SETDB1 core, HUSH, DNA methylation, NuRD, PRC system).
+* **Fig S7D** - dot plot of coactivators and chromatin openers by complex (HATs, COMPASS, activating demethylases, SWI/SNF, Mediator).
+
+Input : `obj_path("scored")` (output of pipeline/04; SCT assay only). The score columns `KZFP_module_score1`,
+`Corepressor_module_score1` and `Coactivator_module_score1` are written by pipeline/04 when the KZFP gene list was available;
+the violin panels are skipped with a message if a column is missing, and dot plots use only the genes present in the object.
+Output (`results/Fig5D_FigS7/`): `Fig5D_*.pdf`, `FigS7A_*.pdf`, `FigS7B_*.pdf`, `FigS7C_*.pdf`, `FigS7D_*.pdf`.
+
+```{r libraries}
+# Required packages: Seurat, ggplot2, dplyr, ggpubr
+library(ggpubr)
+```
+
+```{r load}
+obj <- readRDS(obj_path("scored"))
+obj <- annotate_celltypes(obj); Idents(obj) <- "CellType"; DefaultAssay(obj) <- "SCT"
+LTHSC <- get_populations(obj)$LTHSC
+LTHSC$group <- factor(LTHSC$group, levels = group_levels)
+ncol(LTHSC)   # LT-HSC cells
+```
+
+```{r plot_helpers}
+# group colours of the published violins (blue YC, light blue YA, red OC, salmon OA)
+group_colors <- c("Young control" = "#1F78B4", "Young alcohol" = "#A6CEE3", "Old control" = "#E31A1C", "Old alcohol" = "#FB8072")
+cmp4 <- list(c("Young alcohol", "Young control"), c("Old control", "Young control"),
+             c("Old alcohol", "Young control"), c("Old alcohol", "Old control"))
+
+has_score <- function(obj, col) col %in% colnames(obj@meta.data)
+
+# Violin + jittered cells + boxplot of one metadata column across the 4 groups, Wilcoxon rank-sum stars.
+# hide_ns = TRUE leaves out the non-significant brackets (Fig 5D); FALSE shows "ns" (Fig S7A).
+violin_score <- function(seu, feature, title, comparisons = cmp4, hide_ns = FALSE) {
+  df <- data.frame(value = seu[[feature]][, 1], group = factor(seu$group, levels = group_levels))
+  ggplot(df, aes(x = group, y = value, fill = group)) +
+    geom_violin(scale = "width", trim = TRUE) +
+    geom_jitter(width = 0.15, size = 0.1, colour = "grey30", alpha = 0.4) +
+    geom_boxplot(width = 0.1, colour = "black", fill = "white", alpha = 0.7, outlier.shape = NA) +
+    stat_summary(fun = median, geom = "point", size = 0.5, colour = "yellow") +
+    wilcox_brackets(df, comparisons, hide_ns = hide_ns, levels_x = group_levels) +
+    scale_fill_manual(values = group_colors) +
+    scale_x_discrete(labels = group_short[group_levels]) +
+    labs(x = NULL, y = "Module Score", title = title) +
+    theme_classic(base_size = 14) +
+    theme(legend.position = "none", plot.title = element_text(hjust = 0.5))
+}
+
+# Dot plot of a gene vector or a named list of gene vectors (facets by complex), inferno scale as in Fig S7.
+dotplot_genes <- function(seu, features, title, xlab = NULL, ylab = NULL) {
+  p <- DotPlot(seu, assay = "SCT", features = features, group.by = "group") +
+    scale_color_viridis_c(option = "B") +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+    labs(title = title, x = xlab, y = ylab, colour = "Relative Expression\n(Z-score)", size = "Percent\nExpressed (%)") +
+    theme(plot.title = element_text(hjust = 0.5))
+  if (is.list(features)) {
+    # one facet per complex: grey strip with the complex name wrapped over two lines (no clipping of long names)
+    p <- p + facet_grid(~feature.groups, scales = "free_x", space = "free_x",
+                        labeller = labeller(feature.groups = label_wrap_gen(width = 11))) +
+      theme(strip.background = element_rect(fill = "grey90", colour = "black"),
+            strip.text.x = element_text(size = 8, face = "bold"),
+            panel.spacing.x = unit(0.3, "lines"))
+  }
+  p
+}
+present_genes <- function(seu, genes) genes[genes %in% rownames(seu[["SCT"]])]
+```
+
+# Fig 5D - corepressor, coactivator and difference scores in LT-HSC
+
+```{r fig5d_violins}
+# difference = Corepressor score - Coactivator score, computed here as a new metadata column
+if (has_score(LTHSC, "Corepressor_module_score1") && has_score(LTHSC, "Coactivator_module_score1")) {
+  LTHSC$Corepressor_minus_Coactivator <- LTHSC$Corepressor_module_score1 - LTHSC$Coactivator_module_score1
+  fig5d <- list(
+    list(feature = "Corepressor_module_score1",     title = "Corepressors\n(KZFPs + Machinery)",     file = "Fig5D_corepressors.pdf"),
+    list(feature = "Coactivator_module_score1",     title = "Coactivators",                          file = "Fig5D_coactivators.pdf"),
+    list(feature = "Corepressor_minus_Coactivator", title = "Corepressors - Coactivators\nDifferences", file = "Fig5D_difference.pdf"))
+  for (f in fig5d) {
+    p <- violin_score(LTHSC, f$feature, f$title, hide_ns = TRUE)     # y limits automatic
+    print(p)
+    save_pdf(p, f$file, out, width = 6, height = 7)
+  }
+} else message("Corepressor_module_score1 / Coactivator_module_score1 not in the scored object - Fig 5D skipped.")
+```
+
+# Fig S7A - KZFP module score in LT-HSC
+
+```{r figs7a_violin}
+if (has_score(LTHSC, "KZFP_module_score1")) {
+  p <- violin_score(LTHSC, "KZFP_module_score1", "Mouse KZFP\nImbeault et al. (2017)", hide_ns = FALSE)
+  print(p)
+  save_pdf(p, "FigS7A_KZFP_module_score.pdf", out, width = 6, height = 7)
+} else message("KZFP_module_score1 not in the scored object - Fig S7A skipped.")
+```
+
+# Fig S7B - 30 representative KZFP genes
+
+```{r figs7b_dotplot}
+# Gene symbols of the published panel (left to right)
+kzfp30 <- c("Zfp738", "Zfp760", "Zfp729b", "2610044O15Rik8", "Platr25", "B230307C23Rik", "4930522L14Rik", "Zfp119a", "Zfp65", "Zfp141",
+            "Gm14325", "Zfp874b", "Zfp874a", "Zfp30", "Zfp60", "Gm14399", "Zfp442", "Zfp930", "Zscan25", "Gm14440",
+            "D130040H23Rik", "Gm20939", "Zfp780b", "Zfp947", "Zfp599", "Zfp712", "Zfp709", "Zfp810", "6720489N17Rik", "Zfp300")
+kzfp_present <- present_genes(LTHSC, kzfp30)
+message(length(kzfp_present), " of ", length(kzfp30), " KZFP genes present in the object",
+        if (length(kzfp_present) < length(kzfp30)) paste0("; missing: ", paste(setdiff(kzfp30, kzfp_present), collapse = ", ")) else "")
+if (length(kzfp_present) > 0) {
+  p <- dotplot_genes(LTHSC, kzfp_present, "Expression of 30 representative Imbeault et al (2017) mouse KZFP in LT-HSC",
+                     xlab = "KZFP genes", ylab = "Groups")
+  print(p)
+  save_pdf(p, "FigS7B_Dotplot_30_KZFP_LT-HSC.pdf", out, width = 12, height = 4)
+}
+```
+
+# Fig S7C / S7D - machinery dot plots grouped by complex
+
+```{r figs7cd_dotplots}
+# gene lists of the Fig S7C / S7D legends (same lists as the corepressor / coactivator scores of pipeline/04)
+corepressor_machinery <- list(
+  "SETDB1 Core"     = c("Echdc1", "Setdb1", "Trim28"),
+  "HUSH"            = c("Mphosph8", "Tasor"),
+  "DNA Methylation" = c("Dnmt1", "Dnmt3a", "Dnmt3b", "Uhrf1"),
+  "NuRD Complex"    = c("Chd4", "Hdac1", "Hdac2", "Mbd3"),
+  "PRC system"      = c("Eed", "Ezh2", "Suv39h1", "Suv39h2"))
+coactivator_machinery <- list(
+  "Histone Acetyltransferases" = c("Crebbp", "Ep300", "Kat2a", "Kat2b", "Kat5"),
+  "COMPASS (H3K4me3)"          = c("Kmt2a", "Kmt2b", "Kmt2c", "Kmt2d"),
+  "Activating Demethylases"    = c("Kdm4a", "Kdm4b", "Kdm6a", "Kdm6b"),
+  "SWI/SNF Remodelers"         = c("Arid1a", "Arid1b", "Smarca4", "Smarcc1", "Smarcd1"),
+  "Mediator Complex"           = c("Med1", "Med12", "Med14"))
+
+# keep the genes present in the object; drop empty complexes. A named list of features makes DotPlot facet the genes by complex.
+filter_complexes <- function(lst) { lst <- lapply(lst, function(g) present_genes(LTHSC, g)); lst[lengths(lst) > 0] }
+corepressor_machinery <- filter_complexes(corepressor_machinery)
+coactivator_machinery <- filter_complexes(coactivator_machinery)
+
+if (length(corepressor_machinery) > 0) {
+  p7c <- dotplot_genes(LTHSC, corepressor_machinery, "Corepressor Catalytic Machinery (LT-HSCs)")
+  print(p7c)
+  save_pdf(p7c, "FigS7C_Dotplot_corepressor_machinery_LT-HSC.pdf", out, width = 10, height = 4.5)
+}
+if (length(coactivator_machinery) > 0) {
+  p7d <- dotplot_genes(LTHSC, coactivator_machinery, "Coactivators & Chromatin Openers (LT-HSCs)")
+  print(p7d)
+  save_pdf(p7d, "FigS7D_Dotplot_coactivators_LT-HSC.pdf", out, width = 11, height = 4.5)
+}
+```
+
+```{r session}
+sessionInfo()
+```

@@ -1,0 +1,157 @@
+---
+title: "Fig 3A-B and Fig S4A-B - LSK UMAP, cell-type proportions, stem-cell score, cluster markers"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+source("../R/config.R"); source("../R/helpers.R")
+out <- fig_dir("Fig3AB_FigS4AB")      # results/Fig3AB_FigS4AB/
+```
+
+## Purpose
+
+Panels produced (legend text condensed):
+
+* **Fig 3A** - UMAP of flow-sorted murine LSK cells in the four groups (YC, YA, OC, OA) coloured by cell type
+  (all groups together and one UMAP per group).
+* **Fig 3B** - proportions of the cell-type clusters within the LSK compartment in each group, plus the table of
+  cell numbers per cell type and group.
+* **Fig S4A** - violin plot of the Stem Cell module score (Nestorowa et al. stemness signature, `Stem_cell_score1`,
+  made in `pipeline/04_module_scores.Rmd`) across the HSPC and differentiated progenitor clusters.
+* **Fig S4B** - heatmap of relative expression of the top 10 cluster marker genes (FindAllMarkers, Wilcoxon rank-sum
+  test, positive markers only; adjusted p-value <= 0.01, log2 fold change >= 1.6).
+
+Cell types are the submitted labels (`CellType`, from `cluster_labels.csv`).
+
+Input: `obj_path("scored")` (`CombinedCluster_scored.rds`, SCT assay only).
+Outputs in `results/Fig3AB_FigS4AB/`: `All_samples_no_label_UMAP.pdf`, `<YC|YA|OC|OA>_UMAP.pdf`,
+`cell_type_proportion.pdf`, `cells_per_annotation.xlsx`, `StemCellScore.pdf`, `DEG_all_cluster_markers.xlsx`,
+`all_markers_by_CellType.rds` (cached marker table), `Top10-cluster-markers.pdf`, `Top10-cluster-markers_genes.xlsx`.
+
+```{r libraries}
+library(Seurat); library(ggplot2); library(dplyr); library(tidyr); library(writexl)
+```
+
+## Load object
+
+```{r load}
+obj <- readRDS(obj_path("scored"))
+obj <- annotate_celltypes(obj); Idents(obj) <- "CellType"; DefaultAssay(obj) <- "SCT"
+
+message("Cells: ", ncol(obj), " (37,146 in the final object)")
+```
+
+## Fig 3A - UMAP of LSK cells (all groups and per group)
+
+```{r fig3a_umap}
+# All groups together (pt.size 0.1, 10 x 8 in)
+p_all <- umap_celltype(obj, pt.size = 0.1, title = "All Group UMAP")
+print(p_all)
+save_pdf(p_all, "All_samples_no_label_UMAP.pdf", out, width = 10, height = 8)
+
+# One UMAP per group (pt.size 1, 10 x 8 in); panel title = YC / YA / OC / OA as in the figure
+for (g in group_levels) {
+  p_g <- umap_celltype(obj, grp = g, pt.size = 1, title = group_short[[g]])
+  print(p_g)
+  save_pdf(p_g, paste0(group_short[[g]], "_UMAP.pdf"), out, width = 10, height = 8)
+}
+```
+
+## Fig 3B - cell-type proportions per group and cell-number table
+
+```{r fig3b_proportions}
+# Stacked bars of cell-type proportions per group (y axis in %, groups as YC/YA/OC/OA)
+prop_plot <- celltype_proportion_plot(obj) +
+  scale_x_discrete(labels = group_short) +
+  scale_y_continuous(labels = function(x) x * 100) +
+  xlab(NULL) + ylab("Cell type proportion (%)")
+print(prop_plot)
+save_pdf(prop_plot, "cell_type_proportion.pdf", out, width = 5, height = 5)
+
+# Cells per cell type (total and per group)
+cells_total <- as.data.frame(table(obj$CellType))
+colnames(cells_total) <- c("Annotation", "Cells")
+cells_group <- as.data.frame.matrix(table(obj$CellType, obj$group))
+cells_group$Annotation <- rownames(cells_group)
+cells_table <- dplyr::left_join(cells_total, cells_group, by = "Annotation")
+print(cells_table)
+stopifnot(sum(cells_table$Cells) == ncol(obj))
+save_xlsx(cells_table, "cells_per_annotation.xlsx", out)
+```
+
+## Fig S4A - Stem Cell module score across cell types
+
+```{r figs4a_stemscore}
+# Stem_cell_score1 = AddModuleScore(name = "Stem_cell_score") from pipeline/04_module_scores.Rmd
+if ("Stem_cell_score1" %in% colnames(obj@meta.data)) {
+  # NOTE: y axis 0-1.25 as in the published panel (draft limit 1.2 cut the top tick)
+  stemcell <- VlnPlot(obj, features = "Stem_cell_score1", assay = "SCT", group.by = "CellType",
+                      pt.size = 0, cols = celltype_colors()) +
+    stat_summary(fun = median, geom = "point", size = 0.5, color = "yellow",
+                 position = position_dodge(width = 0.9)) +
+    geom_boxplot(width = 0.1, color = "black", alpha = 0.5, position = position_dodge(width = 0.9)) +
+    coord_cartesian(ylim = c(0, 1.25)) +
+    labs(title = "Stem Cell", y = "Module scores", x = NULL) +
+    theme_classic() +
+    theme(legend.position = "none", plot.title = element_text(hjust = 0.5, face = "plain"),
+          axis.text.x = element_text(angle = 45, hjust = 1))
+  print(stemcell)
+  save_pdf(stemcell, "StemCellScore.pdf", out, width = 15, height = 6)
+} else {
+  message("Stem_cell_score1 not in the object: Fig S4A skipped")
+}
+```
+
+## Fig S4B - top-10 cluster marker genes
+
+Markers are computed for each of the 15 cell-type clusters (`CellType`). Parameters of the original analysis
+(2024-10-27 / 2025-06-13 notebooks): `min.pct = 0.25`, `only.pos = TRUE`, `min.diff.pct = 0.25`, `logfc.threshold = 0.25`,
+Wilcoxon rank-sum test. The table is cached in `results/Fig3AB_FigS4AB/` and read back when the chunk is re-run.
+
+```{r figs4b_markers}
+Idents(obj) <- "CellType"
+marker_rds <- file.path(out, "all_markers_by_CellType.rds")
+if (file.exists(marker_rds)) {
+  all_markers <- readRDS(marker_rds)
+} else {
+  # recorrect_umi = FALSE: the SCT 'data' values are tested as stored
+  all_markers <- FindAllMarkers(obj, assay = "SCT", test.use = "wilcox",
+                                min.pct = 0.25, only.pos = TRUE,
+                                min.diff.pct = 0.25, logfc.threshold = 0.25,
+                                recorrect_umi = FALSE)
+  saveRDS(all_markers, marker_rds)
+  save_xlsx(all_markers, "DEG_all_cluster_markers.xlsx", out)
+}
+
+# NOTE: filters as in the original code (strict > 1.6 and < 0.01 on positive markers, plus pct.1 > 0.5);
+# "top 10" = the first 10 rows per cluster after filtering (FindAllMarkers order: p-value, then log2FC)
+top10 <- all_markers %>%
+  group_by(cluster) %>%
+  dplyr::filter(avg_log2FC > 1.6) %>%
+  dplyr::filter(p_val_adj < 0.01) %>%
+  dplyr::filter(pct.1 > 0.5) %>%
+  slice_head(n = 10) %>%
+  ungroup()
+print(table(top10$cluster))
+save_xlsx(as.data.frame(top10), "Top10-cluster-markers_genes.xlsx", out)
+```
+
+```{r figs4b_heatmap}
+# DoHeatmap of the top-10 markers, 200 cells per cell type, cluster colour bar in the submitted colours
+set.seed(1)
+hm_genes <- unique(top10$gene)                 # a gene that marks two clusters is drawn once
+hm_obj <- subset(obj, downsample = 200)
+# the SCT scale.data slot holds residuals of the variable features only: scale the plotted genes explicitly
+hm_obj <- ScaleData(hm_obj, assay = "SCT", features = hm_genes, verbose = FALSE)
+heatmap_marker_Gene_top10 <- DoHeatmap(hm_obj, features = hm_genes, assay = "SCT",
+                                       size = 3, draw.lines = TRUE,
+                                       group.colors = celltype_colors()) +
+  theme(axis.text.y = element_text(size = 5, face = "italic", color = "black"))
+print(heatmap_marker_Gene_top10)
+save_pdf(heatmap_marker_Gene_top10, "Top10-cluster-markers.pdf", out, width = 8, height = 10)
+```
+
+```{r session}
+sessionInfo()
+```

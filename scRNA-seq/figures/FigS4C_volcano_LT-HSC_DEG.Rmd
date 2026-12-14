@@ -1,0 +1,110 @@
+---
+title: "Fig S4C - LT-HSC DEG volcano plots (YA vs YC, OA vs OC, OC vs YC)"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+source("../R/config.R"); source("../R/helpers.R")
+out <- fig_dir("FigS4C")      # results/FigS4C/
+```
+
+# Purpose
+
+**Fig S4C** - "Volcano plots displaying DEGs calculated using the Wilcoxon rank-sum test across three pairwise LT-HSC comparisons:
+YA vs YC (top), OA vs OC (middle), OC vs YC (bottom). Red dots highlight significant DEGs (cutoffs: see the volcano settings below).
+Key up- and downregulated DEGs are labeled. The complete list of DEGs is provided in Table S2."
+
+* Input : `results/05_DEG_by_celltype/{YAvsYC,OAvsOC,OCvsYC}_LT-HSC_DEG-Wilcox.xlsx` (written by `pipeline/05_DEG_by_celltype.Rmd`;
+  columns `genes, p_val, avg_log2FC, pct.1, pct.2, p_val_adj`).
+* Output: `results/FigS4C/Volcano_LT-HSC_{YAvsYC,OAvsOC,OCvsYC}.pdf` (10 x 7 in), one PDF per panel.
+
+```{r libraries}
+# Required packages: EnhancedVolcano, readxl, ggplot2 (Seurat / dplyr are loaded by helpers.R)
+library(EnhancedVolcano)
+library(readxl)
+```
+
+```{r load_deg}
+deg_dir <- file.path(results_dir, "05_DEG_by_celltype")
+read_deg <- function(cmp, pop = "LT-HSC") {
+  f <- file.path(deg_dir, paste0(cmp, "_", pop, "_DEG-Wilcox.xlsx"))
+  stopifnot(file.exists(f))
+  d <- as.data.frame(read_xlsx(f))
+  rownames(d) <- d$genes
+  d
+}
+YAvsYCWilcox <- read_deg("YAvsYC")
+OAvsOCWilcox <- read_deg("OAvsOC")
+OCvsYCWilcox <- read_deg("OCvsYC")
+```
+
+```{r volcano_function}
+# One call per plot; all settings are identical in the three plots except the labelled genes and the title.
+# pCutoff = 0.05 (adjusted p-value) and FCcutoff = 0.5; the dashed vertical lines are drawn at +-0.5.
+# Legend entry 3 reads 'p-adj' because the y axis is the adjusted p-value.
+# NOTE: xlim / ylim (-8..8 / 0..320) are fixed so that the three panels share the same axes as in the published figure.
+lthsc_volcano <- function(df, selectLab, title, down_lab, up_lab) {
+  EnhancedVolcano(df,
+    lab = df$genes,
+    selectLab = selectLab,
+    x = 'avg_log2FC',
+    y = 'p_val_adj',
+    xlim = c(-8, 8),
+    ylim = c(0, 320),
+    title = title,
+    subtitle = NULL,
+    caption = NULL,
+    xlab = bquote(~Log[2]~ 'fold change'),
+    pCutoff = 0.05,
+    FCcutoff = 0.5,
+    cutoffLineType = 'twodash',
+    cutoffLineWidth = 0.8,
+    pointSize = 1.0,
+    labSize = 3.0,
+    colAlpha = 1,
+    legendLabels = c('Not significant', 'Log2FC', 'p-adj', 'Log2FC & p-adj'),
+    legendPosition = 'right',
+    legendLabSize = 12,
+    legendIconSize = 5.0,
+    drawConnectors = TRUE,
+    max.overlaps = 100,
+    gridlines.minor = FALSE) +
+    annotate("text", x = -4, y = 312, label = down_lab, size = 4.5) +    # "Down in ..." / "Up in ..." captions of the panel
+    annotate("text", x = 4,  y = 312, label = up_lab,   size = 4.5)
+}
+```
+
+## Fig S4C (top) - YA vs YC
+
+```{r figS4c_YAvsYC}
+# genes labelled in the published panel
+labels_YAvsYC <- c("Cand2", "H2-Q4", "Cd74", "Fos", "Klf2", "Egr1", "Cdkn1a")
+LTHSC_YAvsYC <- lthsc_volcano(YAvsYCWilcox, labels_YAvsYC, "DEGs of YA vs. YC LT-HSCs", "Down in YA", "Up in YA")
+LTHSC_YAvsYC
+save_pdf(LTHSC_YAvsYC, "Volcano_LT-HSC_YAvsYC.pdf", out, width = 10, height = 7)
+```
+
+## Fig S4C (middle) - OA vs OC
+
+```{r figS4c_OAvsOC}
+labels_OAvsOC <- c("Cand2", "Snora62", "Rn18s-rs5", "Fosb", "mt-Cytb", "Igkv3-4", "Ighv1-85", "Mir5107", "H2-Q4", "Cd74",
+                   "Matn4", "Fos", "Egr1", "Klf2", "Klf4", "Nfkbiz", "Ctsg", "Ifi27l2a", "Irf8")
+LTHSC_OAvsOC <- lthsc_volcano(OAvsOCWilcox, labels_OAvsOC, "DEGs of OA vs. OC LT-HSCs", "Down in OA", "Up in OA")
+LTHSC_OAvsOC
+save_pdf(LTHSC_OAvsOC, "Volcano_LT-HSC_OAvsOC.pdf", out, width = 10, height = 7)
+```
+
+## Fig S4C (bottom) - OC vs YC
+
+```{r figS4c_OCvsYC}
+labels_OCvsYC <- c("Mir6236", "Rps29", "Rps21", "Nupr1", "Mt1", "Mt2", "Cavin2", "Selp", "Cd69", "Flt3", "Ebf1",
+                   "Snora62", "Gm42031", "Hoxb8", "H2-T3", "Cd74")
+LTHSC_OCvsYC <- lthsc_volcano(OCvsYCWilcox, labels_OCvsYC, "DEGs of OC vs. YC LT-HSCs", "Down in OC", "Up in OC")
+LTHSC_OCvsYC
+save_pdf(LTHSC_OCvsYC, "Volcano_LT-HSC_OCvsYC.pdf", out, width = 10, height = 7)
+```
+
+```{r session}
+sessionInfo()
+```

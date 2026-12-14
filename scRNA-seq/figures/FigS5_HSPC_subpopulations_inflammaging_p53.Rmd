@@ -1,0 +1,175 @@
+---
+title: "Fig S5 - inflammaging module scores in ST-HSC / MPP2 / MPP3 / MPP4 and Haem p53 score"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+source("../R/config.R"); source("../R/helpers.R"); source("../R/helpers_brackets.R")
+out <- fig_dir("FigS5")      # results/FigS5/
+```
+
+## Purpose
+
+Panels produced (legend text condensed):
+
+* **S5A-D** - violin plots of the inflammation, ISG, nucleic acid sensor and ribosomal protein module scores in
+  (A) ST-HSC, (B) MPP2, (C) MPP3 and (D) MPP4 across YC, YA, OC, OA (one 6 x 7 in pdf per population and score).
+* **S5E** - Haem p53 module score (16 p53 target genes differentially expressed in Fancd2/Aldh2-deficient HSPCs)
+  projected on the UMAP, separated into the four groups.
+* **S5F** - violin plots of the Haem p53 module score in the LT-HSC cluster and in all LSK cells.
+* **S5G** - violin plots of Cdkn1a and Gadd45a expression across the four groups (LT-HSC).
+* **S5H** - dot plot of 15 Haem p53 genes in the LT-HSC cluster.
+
+Statistics (A-D, F-G): Wilcoxon rank-sum test (*p < 0.05, **p < 0.01, ***p < 0.001, ****p < 0.0001).
+
+Input: `obj_path("scored")` (`CombinedCluster_scored.rds`; columns `Inflammation_module_score1`, `ISG_score1`,
+`Nucleic_acid_sensor_module_scores1`, `Ribosomal_proteins_module_score1`, `HaemP53_Module_Score1`, made in
+`pipeline/04_module_scores.Rmd`). A panel whose score column is absent from the object is skipped with a message.
+Outputs in `results/FigS5/`: `FigS5<A-D>_<population>_<score>.pdf`, `FigS5E_HaemP53_UMAP_by_group.pdf`,
+`FigS5F_HaemP53_LT-HSC.pdf`, `FigS5F_HaemP53_LSK.pdf`, `FigS5G_<gene>_LT-HSC.pdf`, `FigS5H_Dotplot_LT-HSC_HaemP53.pdf`.
+
+```{r libraries}
+library(Seurat); library(ggplot2); library(dplyr); library(ggpubr); library(RColorBrewer); library(patchwork)
+```
+
+```{r load}
+obj <- readRDS(obj_path("scored"))
+obj <- annotate_celltypes(obj); Idents(obj) <- "CellType"; DefaultAssay(obj) <- "SCT"
+pops <- get_populations(obj)       # LTHSC, STHSC, MPP2, MPP3, MPP4, ...
+```
+
+```{r plot_helpers}
+# Group colours YC, YA, OC, OA as drawn in the published violins (yellow, green, light blue, purple)
+group_colors <- c("Young control" = "#e3d132", "Young alcohol" = "#5fc26f",
+                  "Old control" = "#A6CEE3", "Old alcohol" = "#bf99ff")
+
+has_score <- function(obj, col) col %in% colnames(obj@meta.data)
+
+# Four pairwise Wilcoxon rank-sum comparisons drawn as brackets
+cmp4 <- list(c("Young control", "Young alcohol"), c("Young control", "Old control"),
+             c("Young control", "Old alcohol"),   c("Old control", "Old alcohol"))
+
+# Violin + boxplot of one score / gene across the four groups, significance stars (raw Wilcoxon p-values),
+# dashed line at the YC median as in the published panels.
+# NOTE: y limits are applied with coord_cartesian() (inside wilcox_brackets) so that the tests always use all cells.
+vln_panel <- function(seu, feature, ylim, title = feature, ylab = "Module Score",
+                      comparisons = cmp4, hide_ns = FALSE, ref_line = TRUE) {
+  p <- VlnPlot(seu, features = feature, assay = "SCT", group.by = "group", pt.size = 0) +
+    stat_summary(fun = median, geom = "point", size = 0.5, color = "yellow",
+                 position = position_dodge(width = 0.9)) +
+    geom_boxplot(width = 0.1, color = "black", alpha = 0.5, position = position_dodge(width = 0.9)) +
+    ggplot2::scale_fill_manual(values = group_colors) +
+    scale_x_discrete(labels = group_short) +
+    wilcox_brackets(data.frame(group = seu$group, value = FetchData(seu, vars = feature)[[1]]),
+                    comparisons, hide_ns = hide_ns, ylim = ylim, levels_x = group_levels) +
+    labs(title = title, x = NULL, y = ylab) +
+    theme(legend.position = "none", plot.title = element_text(hjust = 0.5, face = "plain"))
+  if (ref_line) {
+    vals <- FetchData(seu, vars = feature)[[1]]
+    p <- p + geom_hline(yintercept = median(vals[seu$group == group_levels[1]]),
+                        linetype = "dashed", linewidth = 0.2)
+  }
+  p
+}
+```
+
+## Fig S5A-D - module scores in ST-HSC, MPP2, MPP3, MPP4
+
+```{r figs5ad_violins}
+# one pdf per population x score; y limits as in the LT-HSC violins (inflammation 0.4 as in the published S5 axes)
+panels <- c(A = "STHSC", B = "MPP2", C = "MPP3", D = "MPP4")
+pop_label <- c(STHSC = "ST-HSC", MPP2 = "MPP2", MPP3 = "MPP3", MPP4 = "MPP4")
+scores <- list(
+  list(feature = "Inflammation_module_score1",         ylim = c(0, 0.4), title = "Inflammation",           tag = "inflammation"),
+  list(feature = "ISG_score1",                         ylim = c(0, 0.6), title = "ISGs",                   tag = "ISGs"),
+  list(feature = "Nucleic_acid_sensor_module_scores1", ylim = c(0, 0.8), title = "Nucleic acid sensors",   tag = "nucleic_acid_sensors"),
+  list(feature = "Ribosomal_proteins_module_score1",   ylim = c(0, 4),   title = "Ribosomal protein genes", tag = "ribosomal_proteins")
+)
+for (panel in names(panels)) {
+  pop <- panels[[panel]]
+  for (s in scores) {
+    if (!has_score(pops[[pop]], s$feature)) {
+      message(s$feature, " is not a column of the object: S5", panel, " ", s$tag, " skipped")
+      next
+    }
+    p <- vln_panel(pops[[pop]], s$feature, s$ylim, title = s$title,
+                   ylab = paste(pop_label[[pop]], "Module Score"))
+    print(p)
+    save_pdf(p, paste0("FigS5", panel, "_", pop_label[[pop]], "_", s$tag, ".pdf"), out, width = 6, height = 7)
+  }
+}
+```
+
+## Fig S5E - Haem p53 module score on the UMAP, split by group
+
+```{r figs5e_umap}
+if (has_score(obj, "HaemP53_Module_Score1")) {
+  # split UMAP, diverging RdBu scale limited to +-0.2 (colour bar of the panel), one panel per group (YC, YA, OC, OA)
+  p1 <- FeaturePlot(obj, features = "HaemP53_Module_Score1", reduction = "umap",
+                    max.cutoff = 0.2, min.cutoff = -0.2, pt.size = 0.6,
+                    split.by = "group", label = FALSE, combine = FALSE)
+  fix.sc <- scale_colour_gradientn(colours = rev(brewer.pal(n = 11, name = "RdBu")), limits = c(-0.2, 0.2))
+  # split plots are returned in the order of the factor levels of obj$group = group_levels
+  # NoAxes() removes the axes; the secondary y-axis title that FeaturePlot(split.by) adds on the right is removed too
+  p2 <- Map(function(x, g) x + fix.sc + NoAxes() + ggtitle(group_short[[g]]) +
+              theme(axis.title.y.right = element_blank(), axis.text.y.right = element_blank(),
+                    axis.ticks.y.right = element_blank(), panel.border = element_rect(colour = "black", fill = NA)),
+            p1, group_levels)
+  haemp53_umap <- wrap_plots(p2, ncol = 2, guides = "collect") +
+    plot_annotation(title = "Haem P53 module scores") &
+    theme(legend.position = "bottom", legend.key.width = unit(1.2, "cm"), legend.text = element_text(size = 8))
+  print(haemp53_umap)
+  save_pdf(haemp53_umap, "FigS5E_HaemP53_UMAP_by_group.pdf", out, width = 12, height = 10)
+} else {
+  message("HaemP53_Module_Score1 is not a column of the object: S5E-F skipped")
+}
+```
+
+## Fig S5F - Haem p53 score in LT-HSC and in all LSK cells
+
+```{r figs5f_violins}
+if (has_score(obj, "HaemP53_Module_Score1")) {
+  # NOTE: the published axes end at about 0.5-0.6; bracket space is added above the data (limit 0.65).
+  # LT-HSC panel: only the significant brackets are drawn (hide.ns), as in the published panel.
+  haemP53lthscViolin <- vln_panel(pops$LTHSC, "HaemP53_Module_Score1", ylim = c(0, 0.65), title = "LT-HSC",
+                                  ylab = "Haem P53 Module Score", hide_ns = TRUE)
+  haemP53lskViolin   <- vln_panel(obj, "HaemP53_Module_Score1", ylim = c(0, 0.65), title = "LSK",
+                                  ylab = "Haem P53 Module Score")
+  print(haemP53lthscViolin); print(haemP53lskViolin)
+  save_pdf(haemP53lthscViolin, "FigS5F_HaemP53_LT-HSC.pdf", out, width = 6, height = 7)
+  save_pdf(haemP53lskViolin,   "FigS5F_HaemP53_LSK.pdf",    out, width = 6, height = 7)
+}
+```
+
+## Fig S5G - Cdkn1a (p21) and Gadd45a expression in LT-HSC
+
+```{r figs5g_violins}
+g_titles <- list(Cdkn1a = expression(italic(Cdkn1a) ~ "(p21)"), Gadd45a = expression(italic(Gadd45a)))
+for (g in names(g_titles)) {
+  if (!g %in% rownames(pops$LTHSC)) { message(g, " not found in the SCT assay: S5G skipped"); next }
+  p <- vln_panel(pops$LTHSC, g, ylim = c(0, 4.5), title = g_titles[[g]],
+                 ylab = "Expression Level", ref_line = FALSE)
+  print(p)
+  save_pdf(p, paste0("FigS5G_", g, "_LT-HSC.pdf"), out, width = 6, height = 7)
+}
+```
+
+## Fig S5H - Haem p53 genes dot plot in LT-HSC
+
+```{r figs5h_dotplot}
+# 15 genes = the 16-gene Haem p53 module without Cdkn1a (shown in S5G), in the order of the published panel
+haemp53_genes <- c("Pml", "Ier5", "Ctsd", "Tnfrsf10b", "Aen", "Casp1", "Perp", "Bbc3", "Ccng1",
+                   "Sulf2", "Pvt1", "Zmat3", "Bax", "Phlda3", "Eda2r")
+haemp53_genes <- intersect(haemp53_genes, rownames(pops$LTHSC))
+DotPlotp53Haem_LTHSC <- DotPlot(pops$LTHSC, assay = "SCT", features = haemp53_genes, group.by = "group") +
+  scale_color_viridis_c(option = "D") +
+  labs(x = NULL, y = NULL, color = "Expression", size = "% Cells") +
+  theme(axis.text.x = element_text(size = rel(0.9), angle = 45, hjust = 1, face = "italic"))
+print(DotPlotp53Haem_LTHSC)
+save_pdf(DotPlotp53Haem_LTHSC, "FigS5H_Dotplot_LT-HSC_HaemP53.pdf", out, width = 8, height = 4)
+```
+
+```{r session_info}
+sessionInfo()
+```

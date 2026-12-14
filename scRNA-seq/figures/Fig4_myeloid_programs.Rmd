@@ -1,0 +1,122 @@
+---
+title: "Figure 4 - CAE upregulates the myeloid transcriptional programs in HSPCs"
+output: html_document
+---
+
+## Purpose
+
+Plots the scRNA-seq panels of **Figure 4** (murine LSK cells; YC = Young control, YA = Young alcohol, OC = Old control, OA = Old alcohol).
+
+* **4A** UMAP-projected neutrophil and monocyte differentiation module scores, one UMAP per group (colour bar -0.2 to 0.2).
+* **4B** Neutrophil and monocyte differentiation module scores in HSC (LT-HSC + ST-HSC) and MPP (MPP2 + MPP3 + MPP4/LMPP) across the four groups.
+* **4C-E** Normalized expression of *Csf1r* (CD115), *Spi1* (PU.1) and *Csf2rb* (CD116) in HSC and MPP.
+* **4F** UMAP projection of the myeloid transcription factors *Cebpa*, *Cebpd* (colour bar -1 to 1) and *Irf8* (-4 to 4) per group, with violins in HSC and MPP; the myeloid-TF module score (`Myelo_TF_score1`) is shown the same way.
+* Wilcoxon rank-sum test (*p < 0.05; **p < 0.01; ***p < 0.001; ****p < 0.0001; ns = not significant) for YC-YA, YC-OC, YC-OA and OC-OA.
+
+**Input:** `obj_path("scored")` (annotated Seurat object with module scores from `pipeline/04_module_scores.Rmd`; SCT assay).
+Columns used: `Neutrophil_Differentiation_score1`, `Monocyte_Differentiation_score1`, `Myelo_TF_score1`.
+**Output:** one PDF per panel in `results/Fig4/`.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+source("../R/config.R"); source("../R/helpers.R"); source("../R/helpers_brackets.R"); source("../R/helpers_violin.R")
+out <- fig_dir("Fig4")      # results/Fig4/
+```
+
+```{r libraries}
+# Required packages: Seurat, ggplot2, dplyr, ggpubr, patchwork, RColorBrewer
+library(Seurat); library(ggplot2); library(dplyr)
+library(ggpubr); library(patchwork); library(RColorBrewer)
+```
+
+## Load object and define populations
+
+```{r load}
+obj <- readRDS(obj_path("scored"))
+obj <- annotate_celltypes(obj); Idents(obj) <- "CellType"; DefaultAssay(obj) <- "SCT"
+pops    <- get_populations(obj)                 # HSC = LT-HSC + ST-HSC, MPP = MPP2 + MPP3 + MPP4/LMPP
+hsc_mpp <- list(HSC = pops$HSC, MPP = pops$MPP)
+```
+
+## Fig 4A - neutrophil / monocyte differentiation module scores (UMAP per group)
+
+```{r fig4a_umap, fig.width=16, fig.height=4}
+# Diverging colour scale (RdBu) clipped at -0.2 / 0.2, as in the colour bar of the figure.
+score_features <- c(Neutrophil = "Neutrophil_Differentiation_score1",
+                    Monocyte   = "Monocyte_Differentiation_score1")
+score_rowlab   <- c(Neutrophil = "Neutrophil Diff", Monocyte = "Monocyte Diff")
+for (nm in names(score_features)) {
+  if (has_score(obj, score_features[[nm]])) {
+    p <- umap_by_group(obj, score_features[[nm]], lim = 0.2, row_label = score_rowlab[[nm]])
+    print(p)
+    save_pdf(p, paste0("Fig4A_", nm, "_differentiation_UMAP.pdf"), out, width = 16, height = 4)
+  } else message("Fig 4A ", nm, " skipped: column ", score_features[[nm]], " not in the object")
+}
+```
+
+## Fig 4B - module scores in HSC and MPP
+
+```{r fig4b_quantification, fig.width=5, fig.height=4}
+# Violin + boxplot per group in HSC and MPP; stars = Wilcoxon rank-sum test.
+score_titles <- c(Neutrophil = "Neutrophil differentiation module",
+                  Monocyte   = "Monocyte differentiation module")
+for (nm in names(score_features)) {
+  if (has_score(obj, score_features[[nm]])) {
+    p <- violin_pops(hsc_mpp, score_features[[nm]], ylab = "Module scores", title = score_titles[[nm]],
+                     cols = fig4_cols, legend = if (nm == "Neutrophil") "top" else "none")
+    print(p)
+    save_pdf(p, paste0("Fig4B_", nm, "_module_score_HSC_MPP.pdf"), out, width = 5, height = 4)
+  } else message("Fig 4B ", nm, " skipped: column ", score_features[[nm]], " not in the object")
+}
+```
+
+## Fig 4C-E - Csf1r, Spi1, Csf2rb in HSC and MPP
+
+```{r fig4cde_violins, fig.width=5, fig.height=4}
+# SCT-normalized expression; title = italic gene symbol + protein name.
+cde <- list(C = list(gene = "Csf1r",  title = expression(italic("Csf1r") ~ "(CD115)")),
+            D = list(gene = "Spi1",   title = expression(italic("Spi1")  ~ "(PU.1)")),
+            E = list(gene = "Csf2rb", title = expression(italic("Csf2rb") ~ "(CD116)")))
+for (panel in names(cde)) {
+  g <- cde[[panel]]$gene
+  p <- violin_pops(hsc_mpp, g, ylab = "Expression Level", title = cde[[panel]]$title, cols = fig4_cols)
+  print(p)
+  save_pdf(p, paste0("Fig4", panel, "_", g, "_violin_HSC_MPP.pdf"), out, width = 5, height = 4)
+}
+```
+
+## Fig 4F - Cebpa, Cebpd, Irf8 (UMAP per group + violins in HSC and MPP)
+
+```{r fig4f_umap_violin, fig.width=16, fig.height=4}
+# Colour-bar limits of the figure: Cebpa +-1, Cebpd +-1, Irf8 +-4.
+f_genes <- c(Cebpa = 1, Cebpd = 1, Irf8 = 4)
+for (g in names(f_genes)) {
+  pu <- umap_by_group(obj, g, lim = f_genes[[g]], row_label = g, italic_label = TRUE)
+  print(pu)
+  save_pdf(pu, paste0("Fig4F_", g, "_UMAP.pdf"), out, width = 16, height = 4)
+
+  pv <- violin_pops(hsc_mpp, g, ylab = "Expression Level", title = g, italic_title = TRUE, cols = fig4_cols)
+  print(pv)
+  save_pdf(pv, paste0("Fig4F_", g, "_violin_HSC_MPP.pdf"), out, width = 5, height = 4)
+}
+```
+
+## Fig 4F - myeloid-TF module score
+
+```{r fig4f_myeloTF_score, fig.width=16, fig.height=4}
+# Myelo_TF_score1 = module score of the myeloid transcription-factor gene set (pipeline/04).
+# NOTE: the colour range -0.2 / 0.2 is the one used for the other module scores in this figure.
+if (has_score(obj, "Myelo_TF_score1")) {
+  p <- umap_by_group(obj, "Myelo_TF_score1", lim = 0.2, row_label = "Myeloid TF module")
+  print(p)
+  save_pdf(p, "Fig4F_Myelo_TF_score_UMAP.pdf", out, width = 16, height = 4)
+
+  p <- violin_pops(hsc_mpp, "Myelo_TF_score1", ylab = "Module scores", title = "Myeloid TF module", cols = fig4_cols)
+  print(p)
+  save_pdf(p, "Fig4F_Myelo_TF_score_violin_HSC_MPP.pdf", out, width = 5, height = 4)
+} else message("Myeloid-TF module score skipped: column Myelo_TF_score1 not in the object")
+```
+
+```{r session_info}
+sessionInfo()
+```

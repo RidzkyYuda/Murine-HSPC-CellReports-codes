@@ -1,0 +1,86 @@
+---
+title: "Figure S10A and Figure S11B-C - Gata2, MHC class II genes and erythroid differentiation score"
+output: html_document
+---
+
+## Purpose
+
+* **Fig S10A** - UMAP projection of *Gata2* per group (YC, YA, OC, OA; colour bar -2 to 2) and violins of *Gata2* expression in HSC (LT-HSC + ST-HSC) and MPP (MPP2 + MPP3 + MPP4/LMPP). Wilcoxon rank-sum test (**p < 0.01, ****p < 0.0001; non-significant brackets hidden).
+* **Fig S11B** - Expression of the MHC class II-associated genes *H2-Aa* and *Cd74* in LT-HSC across the four groups.
+* **Fig S11C** - Erythroid differentiation module score (`Erythroid_differentiation_module_score1`) in LT-HSC across the four groups.
+* S11B-C: Wilcoxon rank-sum test (*p < 0.05; **p < 0.01; ***p < 0.001; ****p < 0.0001; ns) for YC-YA, YC-OC, YC-OA and OC-OA.
+
+**Input:** `obj_path("scored")` (annotated Seurat object with module scores from `pipeline/04_module_scores.Rmd`; SCT assay).
+**Output:** PDFs and one xlsx table in `results/FigS10A_FigS11BC/`.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+source("../R/config.R"); source("../R/helpers.R"); source("../R/helpers_brackets.R"); source("../R/helpers_violin.R")
+out <- fig_dir("FigS10A_FigS11BC")      # results/FigS10A_FigS11BC/
+```
+
+```{r libraries}
+# Required packages: Seurat, ggplot2, dplyr, ggpubr, patchwork, RColorBrewer, writexl
+library(Seurat); library(ggplot2); library(dplyr)
+library(ggpubr); library(patchwork); library(RColorBrewer)
+```
+
+```{r load}
+obj <- readRDS(obj_path("scored"))
+obj <- annotate_celltypes(obj); Idents(obj) <- "CellType"; DefaultAssay(obj) <- "SCT"
+pops    <- get_populations(obj)
+hsc_mpp <- list(HSC = pops$HSC, MPP = pops$MPP)
+```
+
+## Fig S10A - Gata2 (UMAP per group + violins in HSC and MPP)
+
+```{r figs10a_umap, fig.width=16, fig.height=4}
+# Colour bar -2 ... 2 (RdBu); SCT-normalized expression.
+p <- umap_by_group(obj, "Gata2", lim = 2, row_label = "Gata2", italic_label = TRUE)
+print(p)
+save_pdf(p, "FigS10A_Gata2_UMAP.pdf", out, width = 16, height = 4)
+```
+
+```{r figs10a_violin, fig.width=5, fig.height=4}
+# hide.ns: only the significant brackets are drawn, as in the figure.
+p <- violin_pops(hsc_mpp, "Gata2", ylab = "Expression Level", title = "Gata2", italic_title = TRUE,
+                 cols = fig4_cols, hide_ns = TRUE)
+print(p)
+save_pdf(p, "FigS10A_Gata2_violin_HSC_MPP.pdf", out, width = 5, height = 4)
+```
+
+```{r figs10a_medians}
+# Median Gata2 (SCT data) per group in LT-HSC
+gata2_df <- data.frame(Gata2 = feature_values(pops$LTHSC, "Gata2"), group = pops$LTHSC$group)
+gata2_group_medians <- aggregate(Gata2 ~ group, data = gata2_df, FUN = median)
+print(gata2_group_medians)
+save_xlsx(gata2_group_medians, "FigS10A_Gata2_median_per_group_LTHSC.xlsx", out)
+```
+
+## Fig S11B - MHC class II genes H2-Aa and Cd74 in LT-HSC
+
+```{r figs11b_violin, fig.width=3.5, fig.height=4}
+# SCT-normalized expression in LT-HSC; fill colours of the S11 panels (yellow / green / light blue / purple).
+for (g in c("H2-Aa", "Cd74")) {
+  p <- violin_group(pops$LTHSC, g, ylab = "Expression level", title = g, cols = s11_cols, italic_title = TRUE)
+  print(p)
+  save_pdf(p, paste0("FigS11B_", g, "_violin_LTHSC.pdf"), out, width = 3.5, height = 4)
+}
+```
+
+## Fig S11C - Erythroid differentiation module score in LT-HSC
+
+```{r figs11c_violin, fig.width=4.5, fig.height=4}
+# Erythroid_differentiation_module_score1 = AddModuleScore of the erythroid differentiation genes
+# (Hmbs, Urod, Alas2, Alad, Zfpm1, Slc4a1, Nr3c1, Actb, Sec23b, Racgap1), computed in pipeline/04_module_scores.Rmd.
+if (has_score(pops$LTHSC, "Erythroid_differentiation_module_score1")) {
+  p <- violin_group(pops$LTHSC, "Erythroid_differentiation_module_score1", ylab = "Module scores",
+                    title = "Erythroid differentiation", cols = s11_cols, legend = "right")
+  print(p)
+  save_pdf(p, "FigS11C_Erythroid_differentiation_score_LTHSC.pdf", out, width = 4.5, height = 4)
+} else message("Fig S11C skipped: column Erythroid_differentiation_module_score1 not in the object")
+```
+
+```{r session_info}
+sessionInfo()
+```
