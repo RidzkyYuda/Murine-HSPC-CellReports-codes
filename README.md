@@ -10,7 +10,7 @@ parameters, inputs and the figure panels it relates to.
 | Folder | Assay | Organism / reference | Manuscript panels |
 |---|---|---|---|
 | [`scRNA-seq/`](scRNA-seq/) | Single-cell RNA-seq of sorted LSK cells (YC, YA, OC, OA); genes and transposable elements counted with scTE; Seurat | Mouse, mm39 | Fig 3, 4, 5A-B, 5D; S4-S7, S10A, S11B-C |
-| [`scATACseq/`](scATACseq/) | Single-cell ATAC-seq of LSK cells (10x Genomics); ArchR | Mouse, mm10 | Fig 5E-M; S8, S9, S11A |
+| [`scATACseq/`](scATAC-seq/) | Single-cell ATAC-seq of LSK cells (10x Genomics); ArchR | Mouse, mm10 | Fig 5E-M; S8, S9, S11A |
 | [`dsRIPseq/`](dsRIPseq/) | dsRNA immunoprecipitation (J2-RIP) sequencing of bone marrow; genes and TEs | Mouse, mm10 | Fig 5C; S6C-E |
 | [`bulkRNAseq_human/`](bulkRNAseq_human/) | Bulk RNA-seq of human bone-marrow CD34+ cells treated with 0 or 50 mM alcohol; TEtranscripts, DESeq2 | Human, GRCh38 | Fig 7C |
 
